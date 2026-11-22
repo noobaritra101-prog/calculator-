@@ -306,10 +306,27 @@ async def _adexium_schedule_delete(user, chat_id: int, message_id: int) -> None:
     asyncio.create_task(_later())
 
 
-async def send_adexium_ad(user) -> None:
-    """Request one Adexium ad for `user` and DM it to them. Never raises."""
+async def send_adexium_ad(user) -> str:
+    """Request one Adexium ad for `user` and DM it to them. Never raises.
+
+    Returns a short status code so callers (e.g. /earn) can tell the user
+    what happened. Every non-"sent" outcome is also logged with a [adexium]
+    prefix:
+        sent       - ad delivered
+        disabled   - ADEXIUM_ENABLED is False
+        http_<N>   - bid API answered with a non-200 status
+        timeout    - bid API did not answer in time
+        net_error  - network / JSON error talking to the bid API
+        no_ad      - bid API returned an empty list (no ad for this user)
+        bad_ad     - ad payload missing image or clickUrl
+        tg_blocked - Telegram refused the DM (user blocked / never started bot)
+        tg_error   - Telegram rejected the ad (bad image / caption etc.)
+        error      - any other unexpected failure
+    """
+    uid = getattr(user, "id", "?")
     if not ADEXIUM_ENABLED:
-        return
+        print(f"[adexium] skipped for {uid}: ads are disabled (ADEXIUM_ENABLED=False)")
+        return "disabled"
     await _adexium_sweep()
     try:
         payload = {
@@ -320,29 +337,96 @@ async def send_adexium_ad(user) -> None:
             "telegramId": str(user.id),
         }
         timeout = aiohttp.ClientTimeout(total=8)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(ADEXIUM_URL, json=payload) as resp:
-                if resp.status != 200:
-                    print(f"[adexium] bid request failed: HTTP {resp.status}")
-                    return
-                ads = await resp.json(content_type=None)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(ADEXIUM_URL, json=payload) as resp:
+                    if resp.status != 200:
+                        print(f"[adexium] bid request failed for {uid}: HTTP {resp.status}")
+                        return f"http_{resp.status}"
+                    ads = await resp.json(content_type=None)
+        except asyncio.TimeoutError:
+            print(f"[adexium] bid request timed out for {uid} (>8s)")
+            return "timeout"
+        except aiohttp.ClientError as e:
+            print(f"[adexium] bid request network error for {uid}: {e!r}")
+            return "net_error"
+        except ValueError as e:
+            print(f"[adexium] bid response for {uid} was not valid JSON: {e!r}")
+            return "net_error"
 
         # Empty list = no ad for this user -> send nothing.
-        if not ads:
-            return
+        if not ads or not isinstance(ads, list):
+            print(f"[adexium] no ad available for {uid} (lang={payload['language']}, premium={payload['isPremium']}); response={ads!r}")
+            return "no_ad"
         ad = ads[0]
         image, text, btn, url = ad.get("image"), ad.get("text", ""), ad.get("buttonText"), ad.get("clickUrl")
         if not (image and url):
-            return
+            print(f"[adexium] ad for {uid} is missing image/clickUrl: keys={list(ad.keys())}")
+            return "bad_ad"
 
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=btn or "Open", url=url)]])
         # parse_mode=None: advertiser text is sent as plain text.
-        sent = await bot.send_photo(user.id, photo=image, caption=text[:1024], parse_mode=None, reply_markup=kb)
+        sent = await bot.send_photo(user.id, photo=image, caption=(text or "")[:1024], parse_mode=None, reply_markup=kb)
         await _adexium_schedule_delete(user, sent.chat.id, sent.message_id)
-    except (TelegramForbiddenError, TelegramBadRequest):
-        pass  # user hasn't started the bot / blocked it / bad image
+        return "sent"
+    except TelegramForbiddenError as e:
+        print(f"[adexium] Telegram refused DM to {uid} (blocked / not started): {e}")
+        return "tg_blocked"
+    except TelegramBadRequest as e:
+        print(f"[adexium] Telegram rejected ad for {uid} (bad image/caption?): {e}")
+        return "tg_error"
     except Exception as e:
-        print(f"[adexium] failed for {getattr(user, 'id', '?')}: {e!r}")
+        print(f"[adexium] failed for {uid}: {e!r}")
+        return "error"
+
+
+# ==========================================
+# /earn - WATCH AN AD (bot DM only)
+# ==========================================
+_EARN_MESSAGES = {
+    "no_ad":      "📭 <b>No ads available right now.</b>\nThere's no ad for you at the moment — please try again a bit later.",
+    "bad_ad":     "⚠️ <b>The ad couldn't be loaded.</b>\nThe ad provider sent an incomplete ad. Please try again shortly.",
+    "disabled":   "🚫 <b>Ads are currently turned off.</b>\nCheck back later!",
+    "timeout":    "⏱️ <b>The ad server took too long to respond.</b>\nPlease try again in a moment.",
+    "net_error":  "🌐 <b>Couldn't reach the ad server.</b>\nPlease try again in a moment.",
+    "tg_blocked": "⚠️ <b>I couldn't send you the ad.</b>\nMake sure you haven't blocked the bot, then try again.",
+    "tg_error":   "⚠️ <b>The ad couldn't be displayed.</b>\nPlease try again shortly.",
+    "error":      "⚠️ <b>Something went wrong while fetching an ad.</b>\nPlease try again later.",
+}
+
+
+@main_router.message(Command("earn"))
+async def earn_cmd(message: Message):
+    uid_int = message.from_user.id
+    if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
+
+    # Ads are only ever delivered in the bot's DM.
+    if message.chat.type != ChatType.PRIVATE:
+        bot_info = await bot.me()
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Open DM", url=f"https://t.me/{bot_info.username}")]
+        ])
+        await message.reply("🔒 This command can only be used in the bot's DM.", parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if _check_action_cooldown(f"earn_{uid_int}"):
+        await message.reply("⏳ Please wait a few seconds before requesting another ad.", parse_mode=ParseMode.HTML)
+        return
+
+    status = await send_adexium_ad(message.from_user)
+    if status == "sent":
+        return  # the ad itself is the reply
+
+    if status.startswith("http_"):
+        text = (f"⚠️ <b>The ad server returned an error</b> (<code>{status[5:]}</code>).\n"
+                "Please try again later.")
+    else:
+        text = _EARN_MESSAGES.get(status, _EARN_MESSAGES["error"])
+
+    try:
+        await message.reply(text, parse_mode=ParseMode.HTML)
+    except (TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest):
+        pass
 
 
 # ==========================================
@@ -398,9 +482,6 @@ async def daily_reward_cmd(message: Message):
             parse_mode=ParseMode.HTML,
             reply_markup=_bio_kb("daily", user_id, bio_bonus),
         )
-
-        # Fire-and-forget so the ad can never delay or break the claim.
-        asyncio.create_task(send_adexium_ad(message.from_user))
 
 
 async def _daily_text(bio_bonus: bool) -> str:
