@@ -4374,3 +4374,154 @@ async def submit_query_cmd(message: Message, command: CommandObject):
         f"<i>An admin will reply to you here in DM once it's answered.</i>",
         parse_mode=ParseMode.HTML
     )
+
+
+# ==========================================
+# LUCKY SPIN (Mini App > Games > Lucky Spin)
+# ==========================================
+# Rules: watch 2 ads -> 1 spin. After a spin, the next round of 2 ads only
+# counts once 12 hours have passed. The prize is always chosen here; the page
+# only animates what it is told. Ads use the SAME Adsgram block + postback as
+# the Daily Airdrop: its postback must also call spin_ad_credit(uid).
+from fastapi import APIRouter, HTTPException
+
+SPIN_COOLDOWN     = 12 * 3600   # wait after a spin before ads count again
+SPIN_ADS_PER_SPIN = 2
+
+# weight = relative chance (they don't have to add up to 100).
+# weight 0 = can never be won (only shown on the reel).
+SPIN_PRIZES = [
+    {"type": "shards", "amount": 99,    "weight": 30},
+    {"type": "shards", "amount": 100,   "weight": 30},
+    {"type": "shards", "amount": 999,   "weight": 5},
+    {"type": "shards", "amount": 9999,  "weight": 1},
+    {"type": "shards", "amount": 99999, "weight": 0},
+    {"type": "card", "rarity": "Basic 🃏",   "amount": 1,  "weight": 30},
+    {"type": "card", "rarity": "Elite ⚓",    "amount": 1,  "weight": 5},
+    {"type": "card", "rarity": "Divine ❄️", "amount": 1,  "weight": 0.1},
+    {"type": "card", "rarity": "Divine ❄️", "amount": 10, "weight": 0},
+]
+SPIN_FALLBACK = {"type": "shards", "amount": 100}   # if no unlocked card exists for a rarity
+
+
+def _spin_user(uid) -> tuple:
+    db = load_db()
+    user = db.get("users", {}).get(str(uid))
+    if user is None:
+        raise LookupError("Open the bot once first")
+    return db, user
+
+
+def _spin_state(user: dict) -> dict:
+    s = user.setdefault("spin", {})
+    s.setdefault("spins", 0)          # 1 = a spin is unlocked and ready
+    s.setdefault("ad_progress", 0)    # ads watched toward the next spin
+    s.setdefault("last_spin", 0)      # when the last spin was used
+    return s
+
+
+def _spin_payload(user: dict) -> dict:
+    s = _spin_state(user)
+    now = time.time()
+    until = s["last_spin"] + SPIN_COOLDOWN
+    return {
+        "spins": s["spins"],
+        "ad_progress": s["ad_progress"],
+        "ads_required": SPIN_ADS_PER_SPIN,
+        "cooldown": now < until and s["spins"] == 0,
+        "next_at": until,
+        "server_time": now,
+    }
+
+
+def spin_status(uid) -> dict:
+    db, user = _spin_user(uid)
+    return _spin_payload(user)
+
+
+def spin_roll(uid) -> dict:
+    """Use the unlocked spin, pick + credit the prize. No awaits inside, so two
+    quick taps can never spend the same spin twice."""
+    db, user = _spin_user(uid)
+    s = _spin_state(user)
+    if s["spins"] < 1:
+        raise PermissionError("Watch 2 ads to unlock your spin.")
+    s["spins"] = 0
+    s["last_spin"] = time.time()
+
+    live = [p for p in SPIN_PRIZES if p["weight"] > 0]
+    x = random.random() * sum(p["weight"] for p in live)
+    prize = live[-1]
+    for p in live:
+        x -= p["weight"]
+        if x < 0:
+            prize = p
+            break
+
+    card_id = card_data = None
+    if prize["type"] == "card":
+        locked = [a.lower().strip() for a in db.get("settings", {}).get("locked_animes", [])]
+        pool = {k: v for k, v in db.get("global_cards", {}).items()
+                if format_rarity(v["rarity"]) == prize["rarity"]
+                and v["anime"].lower().strip() not in locked}
+        if pool:
+            card_id, card_data = random.choice(list(pool.items()))
+        else:
+            prize = SPIN_FALLBACK
+
+    if prize["type"] == "shards":
+        user["nexus_shards"] = user.get("nexus_shards", 0) + prize["amount"]
+        reward = {"type": "shards", "amount": prize["amount"]}
+    else:
+        cards = user.setdefault("cards", {})
+        entry = cards.setdefault(card_id, {"name": card_data["name"], "rarity": card_data["rarity"], "amount": 0})
+        entry["amount"] += prize["amount"]
+        user["total_claimed"] = user.get("total_claimed", 0) + prize["amount"]
+        word = prize["rarity"].split()[0]
+        reward = {"type": "card", "amount": prize["amount"], "rarity": word,
+                  "card": {"card_id": card_id, "name": card_data["name"], "rarity": word, "anime": card_data["anime"]}}
+    save_db()
+    try:
+        log_action(db, str(uid), {"type": "spin", "reward": reward})
+    except Exception:
+        pass
+    return {"reward": reward, "status": _spin_payload(user)}
+
+
+def spin_ad_credit(uid) -> None:
+    """Call once for every confirmed Adsgram view (same postback the airdrop uses).
+    Ads are ignored while a spin is waiting to be used or during the 12h wait."""
+    try:
+        db, user = _spin_user(uid)
+    except LookupError:
+        return
+    s = _spin_state(user)
+    if s["spins"] > 0 or time.time() < s["last_spin"] + SPIN_COOLDOWN:
+        return
+    s["ad_progress"] += 1
+    if s["ad_progress"] >= SPIN_ADS_PER_SPIN:
+        s["ad_progress"] = 0
+        s["spins"] = 1
+    save_db()
+
+
+# ---- routes (mounted in card_aio.py: app.include_router(spin_api)) ----
+spin_api = APIRouter(prefix="/api/deck")
+
+
+@spin_api.get("/spin/status/{uid}")
+async def spin_status_route(uid: str):
+    try:
+        return spin_status(uid)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+
+
+@spin_api.post("/spin/roll/{uid}")
+async def spin_roll_route(uid: str):
+    try:
+        return spin_roll(uid)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
