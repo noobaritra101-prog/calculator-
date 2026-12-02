@@ -205,6 +205,9 @@ async def adsgram_reward_callback(userid: str, key: str = ""):
     except Exception as e:
         dlog.error(f"[ads/reward] market credit failed for {userid}: {e}")
 
+    # NOTE: Lucky Spin has its own Adsgram block + postback (/api/deck/spin/ad-reward),
+    # so airdrop ads no longer count toward spin progress.
+
     if progress["claimed"]:
         save_db()
         return {"ok": True, "status": "already_claimed_today", "watched": progress["watched"]}

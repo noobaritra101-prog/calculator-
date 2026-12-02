@@ -4382,11 +4382,16 @@ async def submit_query_cmd(message: Message, command: CommandObject):
 # Rules: watch 2 ads -> 1 spin. After a spin, the next round of 2 ads only
 # counts once 12 hours have passed. The prize is always chosen here; the page
 # only animates what it is told. Ads use the SAME Adsgram block + postback as
-# the Daily Airdrop: its postback must also call spin_ad_credit(uid).
+# the Daily Airdrop. Spin uses its OWN Adsgram block with its OWN reward URL
+# (/api/deck/spin/ad-reward), so spin ads never touch the airdrop count and
+# airdrop ads never touch the spin progress.
 from fastapi import APIRouter, HTTPException
 
 SPIN_COOLDOWN     = 12 * 3600   # wait after a spin before ads count again
 SPIN_ADS_PER_SPIN = 2
+# Secret for the Spin Adsgram block's reward URL. Use the SAME value in the
+# Adsgram dashboard:  https://<domain>/api/deck/spin/ad-reward?userid=[userId]&key=<this>
+SPIN_REWARD_SECRET = "PNNdhri_abuiP8ZDl1C_cRSJKSX-Qtjo"
 
 # weight = relative chance (they don't have to add up to 100).
 # weight 0 = can never be won (only shown on the reel).
@@ -4507,6 +4512,23 @@ def spin_ad_credit(uid) -> None:
 
 # ---- routes (mounted in card_aio.py: app.include_router(spin_api)) ----
 spin_api = APIRouter(prefix="/api/deck")
+
+
+@spin_api.get("/spin/ad-reward")
+async def spin_ad_reward_route(userid: str, key: str = ""):
+    """Server-to-server postback for the SPIN Adsgram block only."""
+    if key != SPIN_REWARD_SECRET:
+        raise HTTPException(403, "Invalid key")
+    spin_ad_credit(userid)
+    # keep the Stock Market bonus counting every confirmed ad, as before
+    try:
+        import market
+        _db, _user = _spin_user(userid)
+        market.credit_market_ad(_user)
+        save_db()
+    except Exception:
+        pass
+    return {"ok": True}
 
 
 @spin_api.get("/spin/status/{uid}")
