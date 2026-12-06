@@ -2,6 +2,7 @@ import os
 import json
 import time
 import asyncio
+import threading
 from datetime import datetime, timezone
 
 from aiogram.types import (
@@ -51,6 +52,8 @@ _TYPE_LABELS = {
 
 _vlogs_cache = {}
 _vlogs_dirty = False
+_vlogs_lock = threading.RLock()        # guards changes to the cache and turning it into JSON
+_vlogs_write_lock = threading.Lock()   # one file write at a time
 
 # ==========================================
 # THREAD-SAFE STORAGE ENGINE
@@ -83,12 +86,18 @@ def _flush_vlogs(force: bool = False):
     if not _vlogs_dirty and not force:
         return
     try:
-        tmp = VLOGS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_vlogs_cache, f, indent=2, ensure_ascii=False)
-        os.replace(tmp, VLOGS_FILE)
-        _vlogs_dirty = False
+        # Serialise under the lock so log_action() can't change the dict mid-dump
+        # ("dictionary changed size during iteration"); the slow disk write happens outside it.
+        with _vlogs_lock:
+            _vlogs_dirty = False
+            payload = json.dumps(_vlogs_cache, indent=2, ensure_ascii=False)
+        with _vlogs_write_lock:
+            tmp = f"{VLOGS_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp, VLOGS_FILE)
     except Exception as e:
+        _vlogs_dirty = True   # try again on the next cycle
         print(f"[VLOG] Error writing vlog.json: {e}")
 
 
@@ -97,12 +106,13 @@ def log_action(db: dict, user_id: str, entry: dict):
     entry = dict(entry)
     entry["ts"] = time.time()
     
-    vlogs = load_vlogs()
-    user_logs = vlogs.setdefault(str(user_id), [])
-    user_logs.append(entry)
-    
-    _purge_user_logs(user_logs)
-    save_vlogs()
+    with _vlogs_lock:
+        vlogs = load_vlogs()
+        user_logs = vlogs.setdefault(str(user_id), [])
+        user_logs.append(entry)
+
+        _purge_user_logs(user_logs)
+        save_vlogs()
 
 
 def _purge_user_logs(logs: list) -> bool:
@@ -116,13 +126,14 @@ def _purge_user_logs(logs: list) -> bool:
 def _purge_all_vlogs() -> bool:
     """Purge old entries across all users."""
     changed = False
-    vlogs = load_vlogs()
-    for uid in list(vlogs.keys()):
-        if _purge_user_logs(vlogs[uid]):
-            changed = True
-        if not vlogs[uid]:
-            del vlogs[uid]
-            changed = True
+    with _vlogs_lock:
+        vlogs = load_vlogs()
+        for uid in list(vlogs.keys()):
+            if _purge_user_logs(vlogs[uid]):
+                changed = True
+            if not vlogs[uid]:
+                del vlogs[uid]
+                changed = True
     return changed
 
 

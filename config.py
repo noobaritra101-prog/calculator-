@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 import json
 import re
 import time
@@ -278,15 +279,20 @@ def _flush_db(force: bool = False):
     except Exception as e:
         print(f"[DB] Save error: {e}")
 
+_db_write_lock = threading.Lock()
+
 def _write_db_payload(payload: str):
     """Pure disk I/O on an already-serialized string — safe to run on a
     background thread since it never touches the live _db_cache dict."""
-    tmp = DB_FILE + ".tmp"
     if isinstance(payload, str):
         payload = payload.encode("utf-8")
-    with open(tmp, "wb") as f:
-        f.write(payload)
-    os.replace(tmp, DB_FILE)
+    # One write at a time, each with its own temp file: two overlapping saves used to share
+    # "database.json.tmp", and the second os.replace() then failed with "No such file".
+    with _db_write_lock:
+        tmp = f"{DB_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(payload)
+        os.replace(tmp, DB_FILE)
 
 async def _async_flush_db(force: bool = False):
     """Async-safe flush: serializes _db_cache synchronously on the calling

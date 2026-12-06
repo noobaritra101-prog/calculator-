@@ -1505,7 +1505,9 @@ async def seize_cmd(message: Message, command: CommandObject):
         await message.reply("Provide the character name!\nFormat: <code>/seize</code> [name]", parse_mode=ParseMode.HTML)
         return
 
-    drop_data   = active_drops[cid_str]
+    drop_data   = active_drops.get(cid_str)
+    if drop_data is None:
+        return   # the drop was claimed or expired while we were checking the channel
     card_id     = drop_data["card_id"]
     drop_time   = drop_data["time"]
 
@@ -1518,7 +1520,7 @@ async def seize_cmd(message: Message, command: CommandObject):
         # future /seize hit this same dead end) until the 10-minute
         # auto-expiry finally deleted the message. Clear it immediately
         # instead so a fresh, claimable drop can appear right away.
-        del active_drops[cid_str]
+        active_drops.pop(cid_str, None)
         try:
             await bot.delete_message(chat_id=chat_id, message_id=drop_data.get("message_id"))
         except Exception:
@@ -1549,7 +1551,7 @@ async def seize_cmd(message: Message, command: CommandObject):
         return
 
     time_taken = round(time.time() - drop_time, 2)
-    del active_drops[cid_str]
+    active_drops.pop(cid_str, None)
 
     try:
         await bot.set_message_reaction(

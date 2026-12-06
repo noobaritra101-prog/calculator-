@@ -34,6 +34,7 @@ GCARD_ROUND_TIMEOUT_SECS = 45      # time players have to guess before reveal
 GCARD_REWARD_FULL        = 80      # full name guessed correctly
 GCARD_REWARD_TYPO        = 50      # full name guessed with a spelling mistake
 GCARD_REWARD_HALF        = 40      # only part of the name (e.g. first or last name)
+GCARD_REWARD_PER_GUESS   = GCARD_REWARD_FULL   # legacy name, still imported by versus.py
 
 
 # ── Card pool (same idea as Scramble) ────────────────────────────────────────

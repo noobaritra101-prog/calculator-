@@ -1430,7 +1430,7 @@ async def set_special_cmd(message: Message, command: CommandObject):
     db      = ensure_user(user_id, name, message.from_user.username)
 
     if not command.args:
-        await smart_reply(message, "⚠️ <b>Usage:</b> <code>/special <card name></code>", parse_mode=ParseMode.HTML)
+        await smart_reply(message, "⚠️ <b>Usage:</b> <code>/special &lt;card name&gt;</code>", parse_mode=ParseMode.HTML)
         return
 
     query    = command.args.lower().strip()

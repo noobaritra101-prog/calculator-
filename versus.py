@@ -25,7 +25,7 @@ from config import (
     get_daily_minigame_rewards, DAILY_MINIGAME_REWARD_CAP
 )
 from char_stats import get_char_stats, STAT_FIELDS
-from gcard import GCARD_REWARD_PER_GUESS
+from gcard import GCARD_REWARD_FULL, GCARD_REWARD_TYPO, GCARD_REWARD_HALF
 
 # ==========================================
 # CONSTANTS
@@ -2763,7 +2763,7 @@ def _build_vstats_text(db: dict) -> str:
     f"• <b>Active Today:</b> <code>{g_active_today:,}</code>\n"
     f"• <b>Shards Distributed Today:</b> <code>{g_shards_today:,} 💠</code>\n"
     f"• <b>Total Shards Distributed:</b> <code>{g_shards_total:,} 💠</code>\n"
-    f"• <b>Reward Per Correct Guess:</b> <code>{GCARD_REWARD_PER_GUESS} 💠</code>"
+    f"• <b>Reward Per Guess:</b> <code>{GCARD_REWARD_FULL} full / {GCARD_REWARD_TYPO} misspelled / {GCARD_REWARD_HALF} half 💠</code>"
 )
 
     return stats_text
