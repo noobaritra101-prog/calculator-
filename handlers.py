@@ -1,5 +1,6 @@
 import re
 import math
+import html as _html
 import time
 import uuid
 import random
@@ -27,7 +28,11 @@ from config import (
     group_counters, active_drops, bot_start_time, spoiler_cache, RARITIES,
     RARITY_ORDER, RARITY_SAFE, SAFE_RARITY, format_rarity, load_db, save_db,
     ensure_user, ensure_group, get_mention, is_ghost_banned, is_shadow_banned,
-    format_wait_mmss, QUERY_GROUP_ID, get_query_daily_tracker, halloween_flex_line
+    format_wait_mmss, QUERY_GROUP_ID, get_query_daily_tracker, halloween_flex_line,
+    add_bonus, get_bonus, NEW_PLAYER_DAYS, WELCOME_GIFT_DAYS, WELCOME_GIFT_SHARDS, FIRST_CARD_MSG,
+    account_age_days, is_new_player, can_claim_welcome_gift, is_first_card_bound,
+    active_shard_drops, SHARD_DROP_CHANCE, SHARD_DROP_REWARD, SHARD_DROP_SLOTS,
+    SHARD_DROP_MIN_MESSAGES, SHARD_DROP_EXPIRE_SECS, SHARD_DROP_IMAGE_URL
 )
 from vlog import log_action
 
@@ -53,9 +58,9 @@ DAILY_GIFT_RECEIVE_LIMIT = 4  # Maximum cards a user can receive per day
 
 # Shards transfer cooldown tracking
 _sgive_cooldowns: dict[str, float] = {}
-SGIVE_COOLDOWN_SECS = 300   # seconds between transfers for regular users (5 min)
-SGIVE_MIN_AMOUNT    = 10    # minimum shards per transfer
-SGIVE_MAX_AMOUNT    = 15000 # maximum shards per transfer
+SGIVE_COOLDOWN_SECS = 60    # seconds between transfers for regular users (1 min)
+SGIVE_MIN_AMOUNT    = 1     # minimum shards per transfer
+SGIVE_MAX_AMOUNT    = 30000 # maximum shards per transfer
 
 # ==========================================
 # /qry SUPPORT-TICKET SYSTEM CONFIGURATION
@@ -1132,10 +1137,171 @@ async def expire_drop(chat_id: str, msg_id: int):
             pass
 
 
+# ==========================================
+# SHARD DROPS (a rare alternative to a card drop)
+# ==========================================
+_shard_drop_photo = {"id": None}   # Telegram file_id of the drop image once it has been uploaded
+
+
+def _shard_drop_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Claim Shards", callback_data="shard_claim", style=ButtonStyle.SUCCESS)
+    ]])
+
+
+def _shard_drop_caption(state: dict, ended: bool = False) -> str:
+    reward, slots, claimed = state["reward"], state["slots"], state["claimed"]
+    claimed_lines = "\n".join(
+        f"{i}. {get_mention(uid, name)}" for i, (uid, name) in enumerate(claimed, 1)
+    )
+    if ended or len(claimed) >= slots:
+        title = "SHARD DROP CLAIMED!" if claimed else "SHARD DROP ENDED"
+        text = (
+            f"💠 <b>{title}</b>\n\n"
+            "━━━━━━━━━━━━━━━━━\n"
+            f"<b>Reward:</b> {reward:,} Shards each\n"
+            f"<b>Claimed:</b> {len(claimed)}/{slots} Players\n"
+            "━━━━━━━━━━━━━━━━━"
+        )
+        if claimed:
+            text += f"\n\n<b>Claimed by:</b>\n{claimed_lines}"
+        return text
+
+    slots_line = f"{slots} Players" if not claimed else f"{slots - len(claimed)} of {slots} left"
+    text = (
+        "💠 <b>SHARD DROP APPEARED!</b>\n\n"
+        f"<b>Be Quick!</b> A mysterious treasure containing <b>{reward:,} Nexus Shards</b> has appeared!\n"
+        "━━━━━━━━━━━━━━━━━\n"
+        f"<b>Reward:</b> {reward:,} Shards\n"
+        f"<b>Slots:</b> {slots_line}\n"
+        "━━━━━━━━━━━━━━━━━\n\n"
+        "<b>Tap the button below to participate!</b>"
+    )
+    if claimed:
+        text += f"\n\n<b>Claimed by:</b>\n{claimed_lines}"
+    return text
+
+
+async def _edit_shard_drop(chat_id: int, message_id: int, text: str, kb):
+    try:
+        await bot.edit_message_caption(chat_id=chat_id, message_id=message_id, caption=text,
+                                       reply_markup=kb, parse_mode=ParseMode.HTML)
+    except TelegramBadRequest:
+        try:   # the drop fell back to a plain text message (image could not be sent)
+            await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text,
+                                        reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+async def expire_shard_drop(chat_id: str, msg_id: int):
+    await asyncio.sleep(SHARD_DROP_EXPIRE_SECS)
+    state = active_shard_drops.get(chat_id)
+    if not state or state["message_id"] != msg_id:
+        return
+    del active_shard_drops[chat_id]
+    if not state["claimed"]:
+        try:
+            await bot.delete_message(chat_id=int(chat_id), message_id=msg_id)
+        except Exception:
+            pass
+    else:
+        await _edit_shard_drop(int(chat_id), msg_id, _shard_drop_caption(state, ended=True), None)
+
+
+async def _trigger_shard_drop(chat_id: int) -> bool:
+    """Posts a shard drop. Returns False if it could not be posted (the caller then drops a card)."""
+    cid = str(chat_id)
+    if cid in active_shard_drops:
+        return False
+    db = load_db()
+    state = {"message_id": 0, "time": time.time(), "reward": SHARD_DROP_REWARD,
+             "slots": SHARD_DROP_SLOTS, "claimed": []}
+    caption = _shard_drop_caption(state)
+    kb      = _shard_drop_kb()
+    pic     = db.get("settings", {}).get("shard_drop_pic") or _shard_drop_photo["id"] or SHARD_DROP_IMAGE_URL
+
+    try:
+        msg = await bot.send_photo(chat_id=chat_id, photo=pic, caption=caption,
+                                   reply_markup=kb, parse_mode=ParseMode.HTML)
+        if msg.photo:
+            _shard_drop_photo["id"] = msg.photo[-1].file_id
+    except Exception as e:
+        print(f"[SHARD DROP] Image send failed ({e}); sending text instead")
+        try:
+            msg = await bot.send_message(chat_id=chat_id, text=caption, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception as e2:
+            print(f"[SHARD DROP] Error: {e2}")
+            return False
+
+    state["message_id"] = msg.message_id
+    active_shard_drops[cid] = state
+    asyncio.create_task(expire_shard_drop(cid, msg.message_id))
+    if cid in db["groups"]:
+        db["groups"][cid]["shard_drops"] = db["groups"][cid].get("shard_drops", 0) + 1
+        save_db()
+    return True
+
+
+@main_router.callback_query(F.data == "shard_claim")
+async def shard_claim_cb(cq: CallbackQuery):
+    uid_int = cq.from_user.id
+    if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
+
+    chat_id = str(cq.message.chat.id)
+    state   = active_shard_drops.get(chat_id)
+    if not state or state["message_id"] != cq.message.message_id:
+        await cq.answer("This shard drop has ended.", show_alert=True)
+        return
+
+    user_id = str(uid_int)
+    if any(uid == user_id for uid, _ in state["claimed"]):
+        await cq.answer("You already claimed this drop.", show_alert=True)
+        return
+    if len(state["claimed"]) >= state["slots"]:
+        await cq.answer("All slots are taken.", show_alert=True)
+        return
+
+    db = ensure_user(user_id, cq.from_user.first_name, cq.from_user.username)
+    msgs = db["groups"].get(chat_id, {}).get("msg_counts", {}).get(user_id, 0)
+    if msgs < SHARD_DROP_MIN_MESSAGES:
+        await cq.answer(
+            f"You need at least {SHARD_DROP_MIN_MESSAGES} messages in this group to claim. You have {msgs}.",
+            show_alert=True
+        )
+        return
+
+    # Claim. No await between the checks above and this block, so two taps can't take the same slot.
+    reward = state["reward"]
+    state["claimed"].append((user_id, cq.from_user.first_name))
+    db["users"][user_id]["nexus_shards"] = db["users"][user_id].get("nexus_shards", 0) + reward
+    full = len(state["claimed"]) >= state["slots"]
+    if full:
+        active_shard_drops.pop(chat_id, None)
+    log_action(db, user_id, {
+        "type": "shard_drop",
+        "amount": reward,
+        "chat_id": cq.message.chat.id,
+        "chat_title": cq.message.chat.title or "Group",
+    })
+    save_db()
+
+    await cq.answer(f"You claimed {reward:,} Shards!", show_alert=True)
+    await _edit_shard_drop(cq.message.chat.id, cq.message.message_id,
+                           _shard_drop_caption(state), None if full else _shard_drop_kb())
+
+
 async def trigger_drop(chat_id: int):
     # Groups under DROP_MIN_MEMBERS (40) do not get card drops
     if not await config.group_has_min_members(chat_id):
         return
+
+    # Now and then the drop is a pile of shards instead of a card.
+    if random.random() < SHARD_DROP_CHANCE and await _trigger_shard_drop(chat_id):
+        return
+
     db = load_db()
     if not db["global_cards"]: return
 
@@ -1521,6 +1687,9 @@ async def gift_cmd(message: Message, command: CommandObject):
     if matched_cid in db["users"][user_id].get("star_purchases", []):
         await message.reply("🌟 <b>Star cards cannot be gifted.</b>", parse_mode=ParseMode.HTML)
         return
+    if is_first_card_bound(db["users"][user_id], matched_cid):
+        await message.reply(FIRST_CARD_MSG, parse_mode=ParseMode.HTML)
+        return
     global_data    = db["global_cards"].get(matched_cid, {})
     display_rarity = format_rarity(matched_data["rarity"])
 
@@ -1609,6 +1778,9 @@ async def confirm_gift_cb(cq: CallbackQuery):
 
     if card_id in db["users"][user_id].get("star_purchases", []):
         await cq.answer("🌟 Star cards cannot be gifted.", show_alert=True)
+        return
+    if is_first_card_bound(db["users"][user_id], card_id):
+        await cq.answer("🔒 Your First Card can't be gifted.", show_alert=True)
         return
 
     if _check_action_cooldown(f"gift_{user_id}"):
@@ -1791,6 +1963,15 @@ async def trade_cmd(message: Message, command: CommandObject):
             parse_mode=ParseMode.HTML
         )
         return
+    if is_first_card_bound(db["users"][user_id], my_cid):
+        await message.reply(FIRST_CARD_MSG, parse_mode=ParseMode.HTML)
+        return
+    if is_first_card_bound(db["users"][target_id], their_cid):
+        await message.reply(
+            f"🔒 <b>{their_cdata['name']}</b> is the other player's bound First Card and cannot be traded.",
+            parse_mode=ParseMode.HTML
+        )
+        return
 
     my_rarity    = format_rarity(my_cdata["rarity"])
     their_rarity = format_rarity(their_cdata["rarity"])
@@ -1889,6 +2070,20 @@ async def accept_trade_cb(cq: CallbackQuery):
         try:
             await cq.message.edit_text(
                 "<b>「 TRADE CANCELLED 」</b>\n━━━━━━━━━━━━━━━━━\n🌟 Star cards cannot be traded.",
+                parse_mode=ParseMode.HTML
+            )
+        except Exception:
+            pass
+        return
+
+    if is_first_card_bound(db["users"].get(sender_id, {}), my_cid) or \
+       is_first_card_bound(db["users"].get(target_id, {}), their_cid):
+        trade["status"] = "cancelled"
+        active_trades.pop(trade_id, None)
+        await cq.answer("🔒 A bound First Card cannot be traded.", show_alert=True)
+        try:
+            await cq.message.edit_text(
+                "<b>「 TRADE CANCELLED 」</b>\n━━━━━━━━━━━━━━━━━\n🔒 A bound First Card cannot be traded.",
                 parse_mode=ParseMode.HTML
             )
         except Exception:
@@ -2283,54 +2478,101 @@ async def profile_back_cb(cq: CallbackQuery):
 LEADERBOARD_SYMBOLS = ["✦", "✧", "❖"] + ["◈"] * 7
 
 
-_LB_CACHE = {"at": 0.0, "n": -1, "top": []}
+_LB_CACHE = {
+    "cards":  {"at": 0.0, "n": -1, "top": []},
+    "shards": {"at": 0.0, "n": -1, "top": []},
+}
 LB_CACHE_SECS = 20
 
 
-def _leaderboard_ranking(db: dict) -> list:
+def _lb_value(ud: dict, mode: str) -> int:
+    # Shards board ranks NORMAL shards only (Redeem Shards are bound to the account, so they don't count).
+    return ud.get("nexus_shards", 0) if mode == "shards" else len(ud.get("cards", {}))
+
+
+def _leaderboard_ranking(db: dict, mode: str = "cards") -> list:
     """Sorting every user on each /leaderboard is slow on a big database; reuse the result briefly."""
+    c = _LB_CACHE[mode]
     now = time.time()
     n = len(db["users"])
-    if now - _LB_CACHE["at"] > LB_CACHE_SECS or _LB_CACHE["n"] != n:
-        _LB_CACHE["top"] = sorted(db["users"].items(), key=lambda x: len(x[1].get("cards", {})), reverse=True)
-        _LB_CACHE["at"], _LB_CACHE["n"] = now, n
-    return _LB_CACHE["top"]
+    if now - c["at"] > LB_CACHE_SECS or c["n"] != n:
+        c["top"] = sorted(db["users"].items(), key=lambda x: _lb_value(x[1], mode), reverse=True)
+        c["at"], c["n"] = now, n
+    return c["top"]
 
 
-@main_router.message(Command("leaderboard", "top"))
-async def leaderboard(message: Message):
-    uid_int = message.from_user.id
-    if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
-
-    db      = load_db()
-    top     = _leaderboard_ranking(db)
-    user_id = str(uid_int)
-
-    user_rank = 0
-    for i, (uid, ud) in enumerate(top):
-        if uid == user_id:
-            user_rank = i + 1
-            break
+def _build_leaderboard(db: dict, viewer_id: str, mode: str):
+    """Returns (text, keyboard) for the Cards or Shards board."""
+    top = _leaderboard_ranking(db, mode)
+    user_rank = next((i + 1 for i, (uid, _) in enumerate(top) if uid == viewer_id), 0)
     rank_text = f"#{user_rank}" if user_rank > 0 else "Unranked"
 
-    text = "<b>「 🌐 𝗧𝗢𝗣 𝗖𝗔𝗥𝗗 𝗖𝗢𝗟𝗟𝗘𝗖𝗧𝗢𝗥 ぁ 」</b>\n━━━━━━━━━━━━━━━━━\n\n"
+    if mode == "shards":
+        text = "<b>「 💠 𝗧𝗢𝗣 𝗦𝗛𝗔𝗥𝗗 𝗛𝗢𝗟𝗗𝗘𝗥𝗦 ぁ 」</b>\n━━━━━━━━━━━━━━━━━\n\n"
+    else:
+        text = "<b>「 🌐 𝗧𝗢𝗣 𝗖𝗔𝗥𝗗 𝗖𝗢𝗟𝗟𝗘𝗖𝗧𝗢𝗥 ぁ 」</b>\n━━━━━━━━━━━━━━━━━\n\n"
+
     if not top:
         text += "<i>No collectors found yet.</i>\n"
     else:
         for i, (uid, ud) in enumerate(top[:10]):
             sym       = LEADERBOARD_SYMBOLS[i % 10]
             safe_name = str(ud.get("name", "Unknown")).replace("<", "&lt;").replace(">", "&gt;")
-            text += f"{sym} <b>{safe_name}</b> ― 🎴 {len(ud.get('cards', {}))}\n"
+            if mode == "shards":
+                text += f"{sym} <b>{safe_name}</b> ― 💠 {ud.get('nexus_shards', 0):,}\n"
+            else:
+                text += f"{sym} <b>{safe_name}</b> ― 🎴 {len(ud.get('cards', {}))}\n"
     text += "\n━━━━━━━━━━━━━━━━━"
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🎴 Cards",  callback_data=f"lb_view|{viewer_id}|cards",
+                                 style=ButtonStyle.SUCCESS if mode == "cards" else ButtonStyle.PRIMARY),
+            InlineKeyboardButton(text="💠 Shards", callback_data=f"lb_view|{viewer_id}|shards",
+                                 style=ButtonStyle.SUCCESS if mode == "shards" else ButtonStyle.PRIMARY),
+        ],
         [InlineKeyboardButton(text=f"❖ Your Rank - {rank_text}", callback_data="noop")],
-        [InlineKeyboardButton(text="✕ Close", callback_data=f"close_msg|{uid_int}")]
+        [InlineKeyboardButton(text="Close", callback_data=f"close_msg|{viewer_id}", style=ButtonStyle.DANGER)],
     ])
+    return text, kb
+
+
+@main_router.message(Command("leaderboard", "top"))
+async def leaderboard(message: Message, command: CommandObject):
+    uid_int = message.from_user.id
+    if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
+
+    db   = load_db()
+    mode = "shards" if (command.args or "").strip().lower().startswith("shard") else "cards"
+    text, kb = _build_leaderboard(db, str(uid_int), mode)
 
     pic = db.get("settings", {}).get("leaderboard_pic")
     if pic: await smart_reply_photo(message, photo=pic, caption=text, reply_markup=kb, parse_mode=ParseMode.HTML)
     else:   await smart_reply(message, text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+@main_router.callback_query(F.data.startswith("lb_view|"))
+async def leaderboard_switch_cb(cq: CallbackQuery):
+    uid_int = cq.from_user.id
+    if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
+
+    parts = cq.data.split("|")
+    if len(parts) != 3 or parts[2] not in ("cards", "shards"):
+        await cq.answer()
+        return
+    if str(uid_int) != parts[1]:
+        await cq.answer("This menu is not for you!", show_alert=True)
+        return
+
+    text, kb = _build_leaderboard(load_db(), str(uid_int), parts[2])
+    try:
+        if cq.message.photo:
+            await cq.message.edit_caption(caption=text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        else:
+            await cq.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    except TelegramBadRequest:
+        pass   # "message is not modified" when the same tab is tapped again
+    await cq.answer()
 
 
 # ==========================================
@@ -2445,30 +2687,111 @@ async def inline_query_handler(inline_query: InlineQuery):
 # ==========================================
 # WELCOME CONTROLLERS (/start & /help)
 # ==========================================
-def build_help_text() -> str:
+HELP_CATEGORIES = [
+    ("cards",    "Cards"),
+    ("economy",  "Economy"),
+    ("games",    "Games"),
+    ("activity", "Activity"),
+    ("other",    "Other"),
+]
+
+
+def _help_page_text(page: str) -> str:
+    """Text for one /help page. Built on each call so the /sgive numbers always match the real limits."""
+    if page == "cards":
+        return (
+            "<b>COMMANDS - CARDS</b>\n\n"
+            "/deck - View your card deck\n"
+            "/flex [name] - Showcase one of your cards\n"
+            "/special [name] - Set your featured card\n"
+            "/sortcards - Change how your deck is sorted\n"
+            "/cardlists - Browse every card by anime\n"
+            "/search [name] - Find a card by name\n"
+            "/data [name] - View a card's details (DM only)\n"
+            "/seize [name] - Grab a dropped card\n"
+            "/gift [name] - Gift a card (reply to a user)\n"
+            "/trade [yours] | [theirs] - Card-for-card trade (reply to a user)\n"
+            "/burn [name] - Burn a card for shards\n"
+            "/mybanners - Browse and set your profile banner"
+        )
+    if page == "economy":
+        return (
+            "<b>COMMANDS - ECONOMY</b>\n\n"
+            "/shards - Check your shard balance\n"
+            f"/sgive [amount] - Send shards (reply to a user). {SGIVE_MIN_AMOUNT:,} to {SGIVE_MAX_AMOUNT:,} per transfer, "
+            f"{max(1, SGIVE_COOLDOWN_SECS // 60)} min cooldown\n"
+            "/store - Online store: daily Basic and Elite cards, plus a Divine on Sundays\n"
+            "/sell [name] - List a card in the Offline Market (account 48+ hours old)\n"
+            "/viewsells - View your Offline Market listings\n"
+            "/stockmarket - Open the stock market\n\n"
+            "Redeem Shards (from /redeem and /giftforme) can only be spent in the online store and in Mines."
+        )
+    if page == "games":
+        return (
+            "<b>COMMANDS - GAMES</b>\n\n"
+            "/mines [bet] - Reveal gems and avoid the mines\n"
+            "/webmine - Mines in the Mini App\n"
+            "/tree [bet] - Climb the tree and dodge the snakes\n"
+            "/gcard - Guess the card (groups only)\n"
+            "/scramble - Put a scrambled card image back together\n"
+            "/webscr - Scramble in the Mini App\n"
+            "/match - Memory match in the Mini App\n"
+            "/versus - Challenge a user to a card battle (reply to them)\n"
+            "/vslive - See live Versus matches\n"
+            "/roll - Bowling, 10 tries\n"
+            "/throw - Basketball, 10 tries\n\n"
+            "Leaderboards: /mines_lbd, /tree_lbd, /gcard_lbd, /scramble_lbd, /match_lbd\n\n"
+            "Shards from /gcard, /scramble, /match and /versus share one daily cap."
+        )
+    if page == "activity":
+        return (
+            "<b>COMMANDS - ACTIVITY</b>\n\n"
+            "/daily - Claim your daily shards\n"
+            "/weekly - Claim weekly shards and a card\n"
+            "/earn - Watch an ad for a reward (DM only)\n"
+            "/airdrop - Open the daily airdrop\n"
+            "/referral - Invite friends and earn rewards\n"
+            "/redeem [code] - Redeem a promo code (accounts 25+ days old)\n"
+            "/giftforme - One-time welcome gift for accounts under 10 days old"
+        )
+    if page == "other":
+        return (
+            "<b>COMMANDS - OTHER</b>\n\n"
+            "/profile - View your profile and stats\n"
+            "/leaderboard - Top collectors and top shard holders\n"
+            "/webdeck - Open your deck in the Mini App\n"
+            "/web - Open all Mini Apps\n"
+            "/guide - Open the bot guide\n"
+            "/qry - Reply to a message to submit it as a question\n"
+            "/setspawn - Set how often cards drop in a group (group admins)"
+        )
+    # main page
     return (
-        "<b>「 𝘊𝘖𝘔𝘔𝘈𝘕𝘋𝘚 ぁ 」\n"
-        "━━━━━━━━━━━━━━━━━</b>\n\n"
-        "<b>➷ /profile\n〻 View your profile &amp; stats\n\n"
-        "➷ /deck\n〻 View your card deck\n\n"
-        "➷ /flex [Name]\n〻 Showcase your cards\n\n"
-        "➷ /gift [Name] (reply to msg)\n〻 Gift a card to a user\n\n"
-        "➷ /trade [Your Card] | [Their Card] (reply to msg)\n〻 Propose a card-for-card trade\n\n"
-        "➷ /leaderboard\n〻 Global collector ranking\n\n"
-        "➷ /special [Name]\n〻 Set featured card\n\n"
-        "➷ /daily\n〻 Claim daily shard allowance\n\n"
-        "➷ /weekly\n〻 Claim weekly shards &amp; a Basic or Elite card!\n\n"
-        "➷ /roll\n〻 Play bowling for 10 tries!\n\n"
-        "➷ /throw\n〻 Play basketball for 10 tries!\n\n"
-        "➷ /burn [Name]\n〻 Burn a card for quick Shards!\n\n"
-        "➷ /referral\n〻 View your referral status and link!\n\n"
-        "➷ /redeem [Code]\n〻 Redeem active promotional codes! (must join our channel)\n\n"
-        "➷ /mybanners\n〻 Browse your owned banners &amp; pick one as your profile's current banner!\n\n"
-        "━━━━━━━━━━━━━━━━━\n"
-        "々 Cards randomly appear in chats\n"
-        "々 Type <code>/seize</code> [name] before others to grab them!</b>\n"
-        "━━━━━━━━━━━━━━━━━"
+        "<b>COMMANDS</b>\n\n"
+        "Pick a category below.\n\n"
+        "Cards - view, gift, trade and burn cards\n"
+        "Economy - shards, stores and the stock market\n"
+        "Games - minigames and leaderboards\n"
+        "Activity - daily rewards, referrals and codes\n"
+        "Other - profile, Mini Apps and support\n\n"
+        "Cards drop randomly in chats. Type /seize [name] before others to grab them."
     )
+
+
+def build_help_text(page: str = "main") -> str:
+    return _help_page_text(page)
+
+
+def build_help_keyboard(owner_id, page: str = "main") -> InlineKeyboardMarkup:
+    close_btn = InlineKeyboardButton(text="Close", callback_data=f"close_msg|{owner_id}", style=ButtonStyle.DANGER)
+    if page == "main":
+        btns = [InlineKeyboardButton(text=label, callback_data=f"help|{owner_id}|{key}", style=ButtonStyle.PRIMARY)
+                for key, label in HELP_CATEGORIES]
+        return InlineKeyboardMarkup(inline_keyboard=[btns[0:2], btns[2:4], btns[4:5], [close_btn]])
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Back", callback_data=f"help|{owner_id}|main", style=ButtonStyle.PRIMARY),
+        close_btn,
+    ]])
 
 
 @main_router.message(Command("help"))
@@ -2477,9 +2800,41 @@ async def help_cmd(message: Message):
     if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
     db  = load_db()
     pic = db.get("settings", {}).get("help_pic")
-    kb  = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="メ Close", callback_data=f"close_msg|{uid_int}")]])
+    kb  = build_help_keyboard(uid_int)
     if pic: await smart_reply_photo(message, photo=pic, caption=build_help_text(), reply_markup=kb, parse_mode=ParseMode.HTML)
     else:   await smart_reply(message, build_help_text(), reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+@main_router.callback_query(F.data.startswith("help|"))
+async def help_page_cb(cq: CallbackQuery):
+    uid_int = cq.from_user.id
+    if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
+
+    parts = cq.data.split("|")
+    if len(parts) != 3 or parts[2] not in ("main", *[k for k, _ in HELP_CATEGORIES]):
+        await cq.answer()
+        return
+    if str(uid_int) != parts[1]:
+        await cq.answer("This menu is not for you!", show_alert=True)
+        return
+
+    page = parts[2]
+    text = build_help_text(page)
+    kb   = build_help_keyboard(uid_int, page)
+    msg  = cq.message
+    visible = len(_html.unescape(re.sub(r"<[^>]+>", "", text)))
+    try:
+        if msg.photo and visible <= 1000:
+            await msg.edit_caption(caption=text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        elif msg.photo:
+            # Photo captions are capped at 1024 characters, so a long page continues as a plain message.
+            await msg.delete()
+            await msg.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        else:
+            await msg.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    except TelegramBadRequest:
+        pass
+    await cq.answer()
 
 
 @main_router.callback_query(F.data == "show_help")
@@ -2491,7 +2846,7 @@ async def show_help_cb(cq: CallbackQuery):
     await cq.answer()
     db  = load_db()
     pic = db.get("settings", {}).get("help_pic")
-    kb  = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="メ Close", callback_data=f"close_msg|{uid_int}")]])
+    kb  = build_help_keyboard(uid_int)
     await cq.message.delete()
     if pic: await cq.message.answer_photo(photo=pic, caption=build_help_text(), reply_markup=kb, parse_mode=ParseMode.HTML)
     else:   await cq.message.answer(build_help_text(), reply_markup=kb, parse_mode=ParseMode.HTML)
@@ -2651,13 +3006,15 @@ async def shards_cmd(message: Message):
     if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
     db     = ensure_user(str(uid_int), message.from_user.first_name, message.from_user.username)
     shards = db["users"][str(uid_int)].get("nexus_shards", 0)
+    redeem = get_bonus(db["users"][str(uid_int)])
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Your Shards", url="https://t.me/Animenx_bot/webdeck")]
     ])
     await message.reply(
         f"<b>「 💠 NEXUS SHARDS ぁ 」</b>\n"
         f"━━━━━━━━━━━━━━━━━\n"
-        f"<b>Your Current Shards ⦂ {shards} </b>💠 ",
+        f"<b>Your Current Shards ⦂ {shards} </b>💠 "
+        + (f"\n<b>Redeem Shards ⦂ {redeem} </b>💠 <i>(Store &amp; Mines only)</i>" if redeem else ""),
         reply_markup=kb,
         parse_mode=ParseMode.HTML
     )
@@ -2668,79 +3025,114 @@ async def shards_cmd(message: Message):
 # ==========================================
 # REFERRAL OVERVIEW MENU (/referral)
 # ==========================================
+def _referral_main_view(db: dict, user_id: str):
+    """Main /referral screen: stats + [Generate My link] / [Rules] [Reward]."""
+    ref_count = len(db["users"][user_id].get("referrals", []))
+
+    if ref_count < 5:
+        target, reward = 5, "1x Basic Card 🃏 &amp; 200 Shards"
+    elif ref_count < 10:
+        target, reward = 10, "1x Elite Card ⚓ &amp; 500 Shards"
+    elif ref_count < 20:
+        target, reward = 20, "1x Divine Card ❄️ &amp; 1500 Shards"
+    else:
+        target, reward = 20 + (((ref_count - 20) // 20) + 1) * 20, "1x Divine Card ❄️ &amp; 2000 Shards"
+
+    text = (
+        "<b>⊕ REFERRAL PROGRAM</b>\n\n"
+        "<b>Your Referral Stats:</b>\n"
+        f"  ├ Successful Invites: <b>{ref_count}</b>\n"
+        f"  ├ Next Milestone: <b>{target}</b> (Reward: {reward})\n"
+        f"  └ Progress: <b>{ref_count}/{target}</b>"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Generate My link", callback_data=f"ref_link|{user_id}", style=ButtonStyle.SUCCESS)],
+        [
+            InlineKeyboardButton(text="Rules",  callback_data=f"ref_rules|{user_id}",  style=ButtonStyle.PRIMARY),
+            InlineKeyboardButton(text="Reward", callback_data=f"ref_reward|{user_id}", style=ButtonStyle.PRIMARY),
+        ],
+    ])
+    return text, kb
+
+
+def _referral_back_kb(user_id: str) -> list:
+    return [InlineKeyboardButton(text="Back", callback_data=f"ref_menu|{user_id}", style=ButtonStyle.DANGER)]
+
+
 @main_router.message(Command("referral", "refer"))
 async def referral_cmd(message: Message):
     uid_int = message.from_user.id
     if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
 
-    user_id  = str(uid_int)
-    db       = ensure_user(user_id, message.from_user.first_name, message.from_user.username)
-    bot_info = await bot.me()
+    user_id = str(uid_int)
+    db      = ensure_user(user_id, message.from_user.first_name, message.from_user.username)
+    text, kb = _referral_main_view(db, user_id)
+    await message.reply(text, reply_markup=kb, parse_mode=ParseMode.HTML)
 
-    ref_link       = f"https://t.me/{bot_info.username}?start=ref_{user_id}"
-    referred_users = db["users"][user_id].get("referrals", [])
-    ref_count      = len(referred_users)
 
-    if ref_count < 5:
-        next_milestone = "<b><i>5</i></b> (Reward: 1x Basic Card 🃏 &amp; 200 Shards)"
-        progress       = f"<b><i>{ref_count}/5</i></b>"
-    elif ref_count < 10:
-        next_milestone = "<b><i>10</i></b> (Reward: 1x Elite Card ⚓ &amp; 500 Shards)"
-        progress       = f"<b><i>{ref_count}/10</i></b>"
-    elif ref_count < 20:
-        next_milestone = "<b><i>20</i></b> (Reward: 1x Divine Card ❄️ &amp; 1500 Shards)"
-        progress       = f"<b><i>{ref_count}/20</i></b>"
-    else:
-        target_loop    = 20 + (((ref_count - 20) // 20) + 1) * 20
-        next_milestone = f"<b><i>{target_loop}</i></b> (Reward: 1x Divine Card ❄️ &amp; 2000 Shards)"
-        progress       = f"<b><i>{ref_count}/{target_loop}</i></b>"
+@main_router.callback_query(F.data.startswith(("ref_menu|", "ref_link|", "ref_rules|", "ref_reward|")))
+async def referral_menu_cb(cq: CallbackQuery):
+    uid_int = cq.from_user.id
+    if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
 
-    msg = (
-        f"<b>「 👥 REFERRAL PROGRAM ぁ 」</b>\n"
-        f"━━━━━━━━━━━━━━━━━\n\n"
-        f"<b><i>Verification Rule:</i></b> Invited users must seize <b>at least 1 card</b> to validate and trigger payouts.\n\n"
-        f"🔗 <b><i>Your Unique Invite Link:</i></b>\n"
-        f"<code>{ref_link}</code>\n\n"
-        f"📊 <b><i>Your Referral Stats:</i></b>\n"
-        f"  ├ Successful Invites: <b>{ref_count}</b>\n"
-        f"  ├ Next Milestone: {next_milestone}\n"
-        f"  └ Progress: {progress}\n\n"
-        f"<blockquote expandable> 🏆 <b><i>Reward Milestone Rules:</i></b>\n"
-        f"◍ Per Successful Invite: <b><i>+100 Shards</i></b> (Invited gets <b><i>+50</i></b>)\n"
-        f"◍ Reach 5 Invites: <b><i>Basic Card 🃏 + 200 💠</i></b>\n"
-        f"◍ Reach 10 Invites: <b><i>Elite Card ⚓ + 500 💠</i></b>\n"
-        f"◍ Reach 20 Invites: <b><i>Divine Card ❄️ + 1,500 💠</i></b>\n"
-        f"◍ Every 20 Invites after: <b><i>Divine Card ❄️ + 2,000 💠</i></b></blockquote>\n"
-        f"━━━━━━━━━━━━━━━━━"
-    )
-    
-    # "Copy Link" launches Telegram's share portal allowing mobile users to copy to clipboard in 1 tap
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
+    action, _, owner_id = cq.data.partition("|")
+    if str(uid_int) != owner_id:
+        await cq.answer("This menu is not for you!", show_alert=True)
+        return
+
+    user_id = str(uid_int)
+    db      = ensure_user(user_id, cq.from_user.first_name, cq.from_user.username)
+
+    if action == "ref_menu":
+        text, kb = _referral_main_view(db, user_id)
+
+    elif action == "ref_link":
+        bot_info = await bot.me()
+        ref_link = f"https://t.me/{bot_info.username}?start=ref_{user_id}"
+        text = (
+            "<b>⊕ YOUR REFERRAL LINK</b>\n\n"
+            f"<code>{ref_link}</code>\n\n"
+            "Send this link to new players. Use the buttons below to copy or share it."
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[
             [
+                InlineKeyboardButton(text="Copy Link", copy_text=CopyTextButton(text=ref_link), style=ButtonStyle.SUCCESS),
                 InlineKeyboardButton(
                     text="Share Link",
-                    url=f"https://t.me/share/url?url={ref_link}&text=Join%20the%20Anime%20Nexus%20card%20collection%20adventure!"
+                    url=f"https://t.me/share/url?url={ref_link}&text=Join%20the%20Anime%20Nexus%20card%20collection%20adventure!",
+                    style=ButtonStyle.PRIMARY
                 ),
-                InlineKeyboardButton(
-                    text=" Copy Link",
-                    copy_text=CopyTextButton(text=ref_link)
-                )
             ],
-            [
-                InlineKeyboardButton(
-                    text="✕ Close",
-                    callback_data=f"close_msg|{uid_int}"
-                )
-            ]
-        ]
-    )
+            _referral_back_kb(user_id),
+        ])
 
-    await message.reply(
-        msg,
-        reply_markup=kb,
-        parse_mode=ParseMode.HTML
-    )
+    elif action == "ref_rules":
+        text = (
+            "<b>⊕ REFERRAL RULES</b>\n\n"
+            "◍ Share your link with players who have never started the bot.\n"
+            "◍ Each player can only be invited once, and you can't invite yourself.\n"
+            "◍ An invite counts once the invited player claims at least 1 card.\n"
+            "◍ Rewards are paid automatically when an invite counts."
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[_referral_back_kb(user_id)])
+
+    else:  # ref_reward
+        text = (
+            "<b>⊕ REFERRAL REWARDS</b>\n\n"
+            "◍ Every successful invite: +100 💠 (the invited player gets +50 💠)\n"
+            "◍ 5 invites: Basic Card 🃏 + 200 💠\n"
+            "◍ 10 invites: Elite Card ⚓ + 500 💠\n"
+            "◍ 20 invites: Divine Card ❄️ + 1,500 💠\n"
+            "◍ Every 20 invites after that: Divine Card ❄️ + 2,000 💠"
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[_referral_back_kb(user_id)])
+
+    try:
+        await cq.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    except TelegramBadRequest:
+        pass
+    await cq.answer()
+
 
 # ==========================================
 # PROMOTIONAL CODES ENGINE (/redeem)
@@ -2951,6 +3343,104 @@ async def redeem_recheck_cb(cq: CallbackQuery):
     await cq.answer(f"You have not joined the {names} yet.", show_alert=True)
 
 
+# ==========================================
+# WELCOME GIFT (/giftforme) — new players only, once per account
+# ==========================================
+@main_router.message(Command("giftforme"))
+async def giftforme_cmd(message: Message):
+    uid_int = message.from_user.id
+    if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
+
+    async def safe_reply(text, **kwargs):
+        try:
+            await message.reply(text, **kwargs)
+        except (TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest):
+            pass
+
+    user_id = str(uid_int)
+    db   = ensure_user(user_id, message.from_user.first_name, message.from_user.username)
+    user = db["users"][user_id]
+
+    if user.get("welcome_gift"):
+        await safe_reply("<b>Already Claimed</b>\nYou have already claimed your welcome gift.", parse_mode=ParseMode.HTML)
+        return
+    if not can_claim_welcome_gift(user):
+        await safe_reply(
+            f"<b>New Players Only</b>\nThe welcome gift is only for accounts under <b>{WELCOME_GIFT_DAYS} days</b> old.",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    # Random cards from UNLOCKED series only; Sunday Specials are never given out here.
+    locked_lower = [a.lower().strip() for a in db.get("settings", {}).get("locked_animes", [])]
+    special_ids  = {str(x) for x in db.get("settings", {}).get("sunday_special_cards", [])}
+
+    def _pool(rarity):
+        return {k: v for k, v in db["global_cards"].items()
+                if format_rarity(v["rarity"]) == rarity
+                and v["anime"].lower().strip() not in locked_lower
+                and str(k) not in special_ids}
+
+    divines, elites = _pool("Divine ❄️"), _pool("Elite ⚓")
+    if not divines or not elites:
+        await safe_reply("⚠️ The welcome gift isn't available right now. Please try again later.", parse_mode=ParseMode.HTML)
+        return
+
+    cards = user.setdefault("cards", {})
+    def _pick(pool):
+        fresh = {k: v for k, v in pool.items() if k not in cards}   # prefer a card they don't own yet
+        return random.choice(list((fresh or pool).items()))
+
+    d_id, d_data = _pick(divines)
+    e_id, e_data = _pick(elites)
+
+    # Everything below is synchronous (no await) so a double-tap can't claim twice.
+    user["welcome_gift"] = int(time.time())
+    add_bonus(user, WELCOME_GIFT_SHARDS)
+    for cid, cd in ((d_id, d_data), (e_id, e_data)):
+        cards.setdefault(cid, {"name": cd["name"], "rarity": cd["rarity"], "amount": 0})["amount"] += 1
+        user["total_claimed"] = user.get("total_claimed", 0) + 1
+    user["first_card"] = d_id
+
+    banner_name = None
+    bid = banners.pick_redeemable_banner_id(db, "r")
+    if bid:
+        ub = user.setdefault("banners", {})
+        ub.setdefault(bid, {"amount": 0})["amount"] += 1
+        banner_name = db.get("banners", {}).get(bid, {}).get("name", "Unnamed")
+
+    save_db()
+    await check_and_reward_referral(user_id, db)
+    log_action(db, user_id, {
+        "type": "welcome_gift",
+        "redeem_shards": WELCOME_GIFT_SHARDS,
+        "divine": d_data["name"],
+        "elite": e_data["name"],
+        "banner": banner_name,
+        "chat_id": message.chat.id,
+        "chat_title": message.chat.title or message.chat.first_name or "DM",
+    })
+    save_db()
+    await config.flush_db_now()
+
+    lines = [
+        "<b>「 🎁 WELCOME GIFT 」</b>",
+        "━━━━━━━━━━━━━━━━━",
+        f" • 💠 <b>Redeem Shards:</b> +{WELCOME_GIFT_SHARDS:,}\n   <i>Store &amp; Mines only. Can't be transferred.</i>",
+        f" • ❄️ <b>{_html.escape(d_data['name'])}</b> (Divine) — <b>Your First Card</b>\n   <i>Bound to you: can't be sold, traded, gifted or burned.</i>",
+        f" • ⚓ <b>{_html.escape(e_data['name'])}</b> (Elite)",
+    ]
+    if banner_name:
+        lines.append(f" • 🖼️ <b>{_html.escape(str(banner_name))}</b> Banner — check /mybanners")
+    lines.append("━━━━━━━━━━━━━━━━━")
+    caption = "\n".join(lines)
+
+    try:
+        await message.reply_photo(photo=d_data["file_id"], caption=caption, parse_mode=ParseMode.HTML, has_spoiler=True)
+    except Exception:
+        await safe_reply(caption, parse_mode=ParseMode.HTML)
+
+
 @main_router.message(Command("redeem"))
 async def redeem_promo_cmd(message: Message, command: CommandObject):
     uid_int = message.from_user.id
@@ -2974,6 +3464,18 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
         # Smart buttons: only chats the user has NOT joined get a button.
         text, kb = _join_prompt(missing, uid_int)
         await safe_reply(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    # New accounts can't redeem promo codes until they are NEW_PLAYER_DAYS old.
+    _ru = load_db().get("users", {}).get(str(uid_int))
+    if _ru is None or is_new_player(_ru):
+        _age = account_age_days(_ru) or 0
+        _left = max(1, int(NEW_PLAYER_DAYS - _age) + 1)
+        _txt = (f"<b>Promo Codes Locked 🔒</b>\nPromo codes unlock once your account is "
+                f"<b>{NEW_PLAYER_DAYS} days</b> old (<b>{_left}</b> day{'s' if _left != 1 else ''} left).")
+        if _ru is None or can_claim_welcome_gift(_ru):
+            _txt += "\n\n🎁 Meanwhile, claim your welcome gift with /giftforme!"
+        await safe_reply(_txt, parse_mode=ParseMode.HTML)
         return
 
     if not command.args:
@@ -3040,7 +3542,7 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
     for reward in rewards_to_process:
         if reward["type"] == "shards":
             shards_awarded += reward["shards"]
-            db["users"][user_id]["nexus_shards"] = db["users"][user_id].get("nexus_shards", 0) + reward["shards"]
+            add_bonus(db["users"][user_id], reward["shards"])
 
         elif reward["type"] == "card":
             target_rarity = format_rarity(reward["rarity"])
@@ -3145,7 +3647,7 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
         f"📦 <b>Acquired Rewards:</b>"
     ]
     if shards_awarded > 0:
-        msg_lines.append(f" • 💠 <b>Nexus Shards:</b> +{shards_awarded}")
+        msg_lines.append(f" • 💠 <b>Redeem Shards:</b> +{shards_awarded}\n   <i>Spend in the Store &amp; Mines only. Can't be transferred.</i>")
     for cdata, qty in cards_awarded:
         disp_rarity = format_rarity(cdata["rarity"])
         msg_lines.append(f" • 🎴 <b>{cdata['name']}</b> ({disp_rarity}) x{qty}")
@@ -4517,8 +5019,12 @@ spin_api = APIRouter(prefix="/api/deck")
 @spin_api.get("/spin/ad-reward")
 async def spin_ad_reward_route(userid: str, key: str = ""):
     """Server-to-server postback for the SPIN Adsgram block only."""
+    import logging
+    _log = logging.getLogger("spin")
     if key != SPIN_REWARD_SECRET:
+        _log.warning(f"[spin/ad-reward] BAD KEY for userid={userid}")
         raise HTTPException(403, "Invalid key")
+    _log.warning(f"[spin/ad-reward] postback received userid={userid}")
     spin_ad_credit(userid)
     # keep the Stock Market bonus counting every confirmed ad, as before
     try:

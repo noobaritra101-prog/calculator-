@@ -18,7 +18,10 @@ from aiogram.enums import ParseMode
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from config import main_router, load_db, save_db, ensure_user, ADMIN_IDS, is_ghost_banned, is_shadow_banned
+from config import (
+    main_router, load_db, save_db, ensure_user, ADMIN_IDS, is_ghost_banned, is_shadow_banned,
+    spend_shards, spendable_shards, credit_payout
+)
 from vlog import log_action
 
 # ==========================================
@@ -288,7 +291,7 @@ async def api_get_state(user_id: str, init_data: str = ""):
     db = load_db()
     ensure_user(user_id, "User", None)
     user_data = db["users"].get(user_id, {})
-    balance = user_data.get("nexus_shards", 0)
+    balance = spendable_shards(user_data)
 
     game = active_games.get(str(user_id))
     if not game:
@@ -343,10 +346,10 @@ async def api_start_game(req: StartGameReq):
         raise HTTPException(status_code=400, detail=f"Mines must be between {MIN_MINES} and {MAX_MINES}")
 
     user_data = db["users"][uid]
-    if user_data.get("nexus_shards", 0) < req.bet:
+    _split = spend_shards(user_data, req.bet)
+    if _split is None:
         raise HTTPException(status_code=400, detail="Insufficient Shards for this bet.")
-
-    user_data["nexus_shards"] -= req.bet
+    bonus_part = _split[0]
     user_data["mines_bet"] = user_data.get("mines_bet", 0) + req.bet
     user_data["mines_games"] = user_data.get("mines_games", 0) + 1
 
@@ -369,9 +372,10 @@ async def api_start_game(req: StartGameReq):
         "safe_tiles": BOARD_SIZE - req.mines,
         "lock": asyncio.Lock(),
         "start_time": time.time(),
+        "bonus_part": bonus_part,
     }
 
-    return {"balance": user_data["nexus_shards"]}
+    return {"balance": spendable_shards(user_data)}
 
 
 @mines_router.post("/reveal")
@@ -414,7 +418,7 @@ async def api_reveal_tile(req: RevealTileReq):
                 "full_board": full_board,
                 "boom_at": idx,
                 "bet": game["bet"],
-                "balance": db["users"][uid].get("nexus_shards", 0)
+                "balance": spendable_shards(db["users"][uid])
             }
 
         # SAFE GEM FOUND
@@ -427,7 +431,7 @@ async def api_reveal_tile(req: RevealTileReq):
             payout = int(game["bet"] * current_mult)
             net_profit_round = payout - game["bet"]
 
-            db["users"][uid]["nexus_shards"] = db["users"][uid].get("nexus_shards", 0) + payout
+            credit_payout(db["users"][uid], payout, game["bet"], game.get("bonus_part", 0))
             db["users"][uid]["mines_won"] = db["users"][uid].get("mines_won", 0) + payout
             _record_win(db["users"][uid], game["bet"], payout, current_mult)
 
@@ -437,6 +441,7 @@ async def api_reveal_tile(req: RevealTileReq):
 
             log_action(db, uid, {
                 "type": "mines_win",
+                "redeem_bet": game.get("bonus_part", 0),
                 "amount": payout,
                 "bet": game["bet"],
                 "mines": game["mines"],
@@ -453,7 +458,7 @@ async def api_reveal_tile(req: RevealTileReq):
                 "payout": payout,
                 "bet": game["bet"],
                 "full_board": full_board,
-                "balance": db["users"][uid].get("nexus_shards", 0)
+                "balance": spendable_shards(db["users"][uid])
             }
 
         cashout_val = int(game["bet"] * current_mult)
@@ -490,7 +495,7 @@ async def api_cashout(req: CashoutReq):
         net_profit_round = payout - game["bet"]
 
         db = load_db()
-        db["users"][uid]["nexus_shards"] = db["users"][uid].get("nexus_shards", 0) + payout
+        credit_payout(db["users"][uid], payout, game["bet"], game.get("bonus_part", 0))
         db["users"][uid]["mines_won"] = db["users"][uid].get("mines_won", 0) + payout
         _record_win(db["users"][uid], game["bet"], payout, current_mult)
 
@@ -500,6 +505,7 @@ async def api_cashout(req: CashoutReq):
 
         log_action(db, uid, {
             "type": "mines_win",
+            "redeem_bet": game.get("bonus_part", 0),
             "amount": payout,
             "bet": game["bet"],
             "mines": game["mines"],
@@ -515,7 +521,7 @@ async def api_cashout(req: CashoutReq):
             "payout": payout,
             "bet": game["bet"],
             "full_board": full_board,
-            "balance": db["users"][uid].get("nexus_shards", 0)
+            "balance": spendable_shards(db["users"][uid])
         }
 
 
@@ -599,11 +605,11 @@ async def mines_cmd(message: Message, command: CommandObject):
         return
 
     user_data = db["users"][uid]
-    if user_data.get("nexus_shards", 0) < bet:
+    _split = spend_shards(user_data, bet)
+    if _split is None:
         await message.reply("You don't have enough Shards for that bet.", parse_mode=ParseMode.HTML)
         return
-
-    user_data["nexus_shards"] -= bet
+    bonus_part = _split[0]
     user_data["mines_bet"] = user_data.get("mines_bet", 0) + bet
     user_data["mines_games"] = user_data.get("mines_games", 0) + 1
 
@@ -627,6 +633,7 @@ async def mines_cmd(message: Message, command: CommandObject):
         "lock": asyncio.Lock(),
         "chat_id": message.chat.id,
         "start_time": time.time(),
+        "bonus_part": bonus_part,
     }
 
     mines_image = db.get("settings", {}).get("mines_image")
@@ -703,7 +710,7 @@ async def mines_tile_cb(cq: CallbackQuery):
             net_profit_round = payout - bet
 
             db = load_db()
-            db["users"][owner_id]["nexus_shards"] = db["users"][owner_id].get("nexus_shards", 0) + payout
+            credit_payout(db["users"][owner_id], payout, bet, game.get("bonus_part", 0))
             db["users"][owner_id]["mines_won"] = db["users"][owner_id].get("mines_won", 0) + payout
             _record_win(db["users"][owner_id], bet, payout, current_mult)
 
@@ -714,6 +721,7 @@ async def mines_tile_cb(cq: CallbackQuery):
 
             log_action(db, owner_id, {
                 "type": "mines_win",
+                "redeem_bet": game.get("bonus_part", 0),
                 "amount": payout,
                 "bet": bet,
                 "mines": mines,
@@ -774,7 +782,7 @@ async def mines_cashout_cb(cq: CallbackQuery):
         net_profit_round = payout - bet
 
         db = load_db()
-        db["users"][owner_id]["nexus_shards"] = db["users"][owner_id].get("nexus_shards", 0) + payout
+        credit_payout(db["users"][owner_id], payout, bet, game.get("bonus_part", 0))
         db["users"][owner_id]["mines_won"] = db["users"][owner_id].get("mines_won", 0) + payout
         _record_win(db["users"][owner_id], bet, payout, final_mult)
 
@@ -785,6 +793,7 @@ async def mines_cashout_cb(cq: CallbackQuery):
 
         log_action(db, owner_id, {
             "type": "mines_win",
+            "redeem_bet": game.get("bonus_part", 0),
             "amount": payout,
             "bet": bet,
             "mines": mines,

@@ -14,9 +14,12 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 import config
+
 from config import (
     bot, main_router, load_db, save_db, ensure_user, 
-    format_rarity, SHOP_PRICES, OFFLINE_STORE_GROUP
+    format_rarity, SHOP_PRICES, OFFLINE_STORE_GROUP,
+    spend_shards, spendable_shards, get_bonus,
+    is_first_card_bound, FIRST_CARD_MSG
 )
 from vlog import log_action
 
@@ -114,16 +117,38 @@ def _is_sunday_special(db: dict, card_id) -> bool:
     """True only on Sunday, for cards on the admin's Sunday Special list."""
     return is_divine_day() and str(card_id) in _sunday_special_ids(db)
 
+def _special_roll_eligible(db: dict, uid: str) -> bool:
+    """Anti-alt gate: only established accounts may roll a Sunday Special.
+    Needs BOTH: account age >= min days, and >= min distinct cards owned.
+    Thresholds can be changed via db['settings']['sunday_min_age_days'] and
+    db['settings']['sunday_min_cards']. Accounts with no 'joined' stamp
+    (legacy users) are treated as old enough."""
+    settings = db.get("settings", {})
+    min_days = int(settings.get("sunday_min_age_days", 14))
+    min_cards = int(settings.get("sunday_min_cards", 10))
+    user = db["users"].get(uid, {})
+    joined = user.get("joined")
+    if joined:
+        age_days = (time.time() - float(joined)) / 86400
+        if age_days < min_days:
+            return False
+    owned = user.get("cards", {})
+    distinct = sum(1 for c in owned.values() if c.get("amount", 0) > 0)
+    return distinct >= min_cards
+
 def _pick_sunday_divine(db: dict, uid: str, divines: dict):
     """Pick the Divine slot card. MUST be called right after random.seed(...)
     so the pick stays deterministic per user/day/refresh.
     - A user who already owns ANY Sunday Special never gets a Sunday Special
       again (they only see regular Divines; if there are none, no Divine slot).
+    - An account that fails the eligibility gate (too new / too few cards,
+      see _special_roll_eligible) is treated the same way: regular Divines only.
     - Everyone else picks evenly from the whole Divine pool.
     """
     special_ids = _sunday_special_ids(db)
     owned = db["users"].get(uid, {}).get("cards", {})
-    if any(str(cid) in special_ids and c.get("amount", 0) > 0 for cid, c in owned.items()):
+    owns_special = any(str(cid) in special_ids and c.get("amount", 0) > 0 for cid, c in owned.items())
+    if owns_special or not _special_roll_eligible(db, uid):
         divines = {k: v for k, v in divines.items() if str(k) not in special_ids}
         if not divines:
             return None
@@ -638,11 +663,10 @@ async def online_store_refresh_cb(cq: CallbackQuery):
             if dp.setdefault("paid_refreshes_used", 0) >= 1:
                 await cq.answer("Paid refresh already claimed!", show_alert=True)
                 return
-            if user_data.get("nexus_shards", 0) < 200:
+            if spend_shards(user_data, 200) is None:
                 await cq.answer("Insufficient Shards! You need 200 Shards 💠.", show_alert=True)
                 return
 
-            user_data["nexus_shards"] -= 200
             dp["paid_refreshes_used"] = 1
             dp["refresh_seed_offset"] = dp.get("refresh_seed_offset", 0) + 1
             reset_bought()
@@ -750,13 +774,10 @@ async def buy_online_execute_cb(cq: CallbackQuery):
         price = SHOP_PRICES.get(rarity, 99999)
 
         user_data = db["users"][uid]
-        current_shards = user_data.get("nexus_shards", 0)
-
-        if current_shards < price:
+        _split = spend_shards(user_data, price)
+        if _split is None:
             await cq.answer(f"Not enough Shards! You need {price} 💠.", show_alert=True)
             return
-
-        db["users"][uid]["nexus_shards"] -= price
 
         if card_id not in db["users"][uid]["cards"]:
             db["users"][uid]["cards"][card_id] = {"name": card_data["name"], "rarity": card_data["rarity"], "amount": 0}
@@ -770,6 +791,7 @@ async def buy_online_execute_cb(cq: CallbackQuery):
 
         log_action(db, uid, {
             "type": "store_buy_online",
+            "redeem_used": _split[0],
             "card_name": card_data["name"],
             "rarity": rarity,
             "price": price,
@@ -858,6 +880,9 @@ async def sell_cmd(message: Message, command: CommandObject):
     if matched_cid in user_data.get("star_purchases", []):
         await message.reply_rich(InputRichMessage(html="🌟 <b>Star cards cannot be sold in the Offline Store.</b>"))
         return
+    if is_first_card_bound(user_data, matched_cid):
+        await message.reply_rich(InputRichMessage(html=FIRST_CARD_MSG))
+        return
 
     global_data = db["global_cards"].get(matched_cid, {})
     
@@ -928,6 +953,9 @@ async def confirm_sell_cb(cq: CallbackQuery):
     # Re-check at confirmation time (the card may have become a star card since /sell)
     if card_id in db["users"][uid].get("star_purchases", []):
         await cq.answer("🌟 Star cards cannot be sold in the Offline Store.", show_alert=True)
+        return
+    if is_first_card_bound(db["users"][uid], card_id):
+        await cq.answer("🔒 Your First Card can't be sold.", show_alert=True)
         return
 
     my_cards[card_id]["amount"] -= 1
@@ -1592,7 +1620,8 @@ async def api_get_online_store(user_id: str):
             "free_refresh_available": free_used < 1,
             "paid_refresh_available": free_used >= 1 and paid_used < 1,
             "paid_refresh_cost": 200,
-            "balance": db["users"][user_id].get("nexus_shards", 0)
+            "balance": spendable_shards(db["users"][user_id]),
+            "redeem_balance": get_bonus(db["users"][user_id])
         }
     except Exception as e:
         dlog.error(f"[store_online_state_CRASH] uid={user_id}: {e}", exc_info=True)
@@ -1629,9 +1658,8 @@ async def api_online_refresh(req: OnlineRefreshRequest):
                     raise HTTPException(status_code=400, detail="Please use your Free Refresh first!")
                 if dp.setdefault("paid_refreshes_used", 0) >= 1:
                     raise HTTPException(status_code=400, detail="Paid refresh already claimed!")
-                if user_data.get("nexus_shards", 0) < 200:
+                if spend_shards(user_data, 200) is None:
                     raise HTTPException(status_code=400, detail="Insufficient Shards! You need 200 Shards 💠.")
-                user_data["nexus_shards"] -= 200
                 dp["paid_refreshes_used"] = 1
                 dp["refresh_seed_offset"] = dp.get("refresh_seed_offset", 0) + 1
                 dp["bought"] = []
@@ -1683,10 +1711,8 @@ async def api_online_buy(req: OnlineBuyRequest):
             price = SHOP_PRICES.get(rarity, 99999)
 
             user_data = db["users"][req.user_id]
-            if user_data.get("nexus_shards", 0) < price:
+            if spend_shards(user_data, price) is None:
                 raise HTTPException(status_code=400, detail=f"Not enough Shards! You need {price} 💠.")
-
-            user_data["nexus_shards"] -= price
             if req.card_id not in user_data["cards"]:
                 user_data["cards"][req.card_id] = {"name": card_data["name"], "rarity": card_data["rarity"], "amount": 0}
             user_data["cards"][req.card_id]["amount"] += 1
@@ -1696,7 +1722,7 @@ async def api_online_buy(req: OnlineBuyRequest):
             save_db()
             await config.flush_db_now()
 
-            new_balance = user_data["nexus_shards"]
+            new_balance = spendable_shards(user_data)
             card_name = card_data["name"]
 
         return {"success": True, "card_name": card_name, "price": price, "new_balance": new_balance}
@@ -1751,6 +1777,10 @@ async def api_create_listing(req: SellRequest):
         my_cards = user_data.get("cards", {})
         if req.card_id not in my_cards or my_cards[req.card_id]["amount"] <= 0:
             raise HTTPException(status_code=404, detail="You do not own this card.")
+        if req.card_id in user_data.get("star_purchases", []):
+            raise HTTPException(status_code=403, detail="Star cards cannot be sold in the Offline Store.")
+        if is_first_card_bound(user_data, req.card_id):
+            raise HTTPException(status_code=403, detail="Your First Card is bound to you and can't be sold.")
 
         global_data = db["global_cards"].get(req.card_id)
         if not global_data:

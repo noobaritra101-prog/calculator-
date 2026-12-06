@@ -19,8 +19,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from aiogram import BaseMiddleware
-from aiogram.types import Message, CallbackQuery, ChatMemberUpdated
-from aiogram.enums import ChatType, ParseMode
+from aiogram.types import Message, CallbackQuery, ChatMemberUpdated, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.enums import ChatType, ParseMode, ButtonStyle
 from aiogram.filters import ChatMemberUpdatedFilter, JOIN_TRANSITION
 from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
 from aiohttp import ClientConnectionError, ServerDisconnectedError
@@ -168,6 +168,42 @@ async def bot_added_to_group(event: ChatMemberUpdated):
 _cb_cooldown: dict[int, float] = {}
 CB_COOLDOWN_SEC = 1.2
 
+# ---- Shadow-ban notices (anime style). Each situation picks the lines that suit it best. ----
+# {name} = the user's mention, {mins} = ban length in minutes.
+SPAM_MSG_FIRST = [      # first offence: cold, dismissive
+    "{name}, your noise is irritating. Silence for {mins} minutes.",
+    "{name}. Spam is beneath you. Be quiet for {mins} minutes.",
+    "Pathetic, {name}. Muted for {mins} minutes. Reflect on it.",
+    "{name}, you've been sealed for {mins} minutes. Spamming was a mistake.",
+]
+SPAM_MSG_REPEAT = [     # banned again shortly after a previous ban: menacing
+    "{name}, I told you once. Now I'll make you quiet for {mins} minutes.",
+    "Don't make me repeat myself, {name}. Muted for {mins} minutes.",
+]
+SPAM_BTN_FIRST = [      # button-spam popups (first offence)
+    "Stop clicking. Sealed for {mins} minutes.",
+    "Annoying. Hands off the buttons for {mins} minutes.",
+]
+SPAM_BTN_REPEAT = [     # button-spam popups (repeat offender)
+    "Enough. You're locked out for {mins} minutes.",
+]
+SPAM_REPEAT_WINDOW = 6 * 3600   # banned again within 6 hours of the last ban = repeat offender
+_spam_last_ban: dict[int, float] = {}
+
+
+def _spam_is_repeat(uid: int) -> bool:
+    """Records this ban and says whether the user was already banned recently."""
+    now = time.time()
+    repeat = now - _spam_last_ban.get(uid, 0.0) < SPAM_REPEAT_WINDOW
+    _spam_last_ban[uid] = now
+    return repeat
+
+
+def _appeal_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Appeal", url=config.MAIN_GROUP_LINK, style=ButtonStyle.PRIMARY)
+    ]])
+
 class GlobalGuardMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data: dict):
         is_msg = isinstance(event, Message)
@@ -194,34 +230,41 @@ class GlobalGuardMiddleware(BaseMiddleware):
                 else:
                     return
 
-            if check_spam(uid):
-                if is_msg:
-                    try:
-                        safe_name = str(user.first_name).replace("<", "&lt;").replace(">", "&gt;")
-                        await event.reply(
-                            f"⚠️ <b><a href='tg://user?id={uid}'>{safe_name}</a></b>, you have been shadow-banned for spamming.\n"
-                            f"🔇 You are muted for 10 minutes.",
-                            parse_mode=ParseMode.HTML
-                        )
-                    except Exception:
-                        pass
-                elif is_callback:
-                    try:
-                        await event.answer("⚠️ You have been shadow-banned for 10 minutes due to button spamming!", show_alert=True)
-                    except Exception:
-                        pass
-                return
-
+            # Already shadow-banned: never ban (or notify) again, whatever they spam. Checked BEFORE
+            # check_spam so a muted user can't trigger a second ban, a second notice or a longer mute.
             if is_shadow_banned(uid):
                 if is_msg and event.text and event.text.startswith("/profile"):
                     pass
                 else:
                     if is_callback:
                         try:
-                            await event.answer("🔇 You are currently shadow-banned. Please wait.", show_alert=True)
+                            await event.answer("You are currently shadow-banned. Please wait.", show_alert=True)
                         except Exception:
                             pass
                     return
+
+            if check_spam(uid):
+                repeat = _spam_is_repeat(uid)
+                mins = max(1, config.SHADOW_BAN_DUR // 60)
+                if is_msg:
+                    try:
+                        safe_name = str(user.first_name).replace("<", "&lt;").replace(">", "&gt;")
+                        mention = f"<b><a href='tg://user?id={uid}'>{safe_name}</a></b>"
+                        line = random.choice(SPAM_MSG_REPEAT if repeat else SPAM_MSG_FIRST)
+                        await event.reply(
+                            line.format(name=mention, mins=mins),
+                            reply_markup=_appeal_keyboard(),
+                            parse_mode=ParseMode.HTML
+                        )
+                    except Exception:
+                        pass
+                elif is_callback:
+                    try:
+                        line = random.choice(SPAM_BTN_REPEAT if repeat else SPAM_BTN_FIRST)
+                        await event.answer(line.format(mins=mins), show_alert=True)
+                    except Exception:
+                        pass
+                return
 
             if is_callback and not event.data.startswith(("vs_", "scr:")):
                 now = time.time()
@@ -242,6 +285,9 @@ class GlobalGuardMiddleware(BaseMiddleware):
             ensure_group(chat_id, event.chat.title)
 
             db_ref = config.load_db()
+            # Per-group message count per user (used for the shard drop claim requirement)
+            _mc = db_ref["groups"].setdefault(chat_id, {}).setdefault("msg_counts", {})
+            _mc[str(uid)] = _mc.get(str(uid), 0) + 1
             s_min = db_ref["groups"].get(chat_id, {}).get("spawn_min", 100)
             s_max = db_ref["groups"].get(chat_id, {}).get("spawn_max", 110)
 

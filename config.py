@@ -53,8 +53,39 @@ OFFLINE_STORE_GROUP = int(os.environ.get("OFFLINE_STORE_GROUP", -1003982098657))
 SHOP_PRICES = {
     "Basic 🃏": 500,
     "Elite ⚓": 1500,
-    "Divine ❄️": 8000
+    "Divine ❄️": 10000
 }
+
+# ==========================================
+# NEW-PLAYER RULES (promo lock, /giftforme welcome gift, bound First Card)
+# ==========================================
+NEW_PLAYER_DAYS      = 25     # accounts younger than this can't /redeem, but can claim /giftforme once
+WELCOME_GIFT_DAYS    = 10     # /giftforme is only for accounts younger than this
+WELCOME_GIFT_SHARDS  = 8000   # paid as Redeem Shards (non-transferable)
+FIRST_CARD_MSG = "🔒 <b>Your First Card is bound to you.</b> It can't be sold, traded, gifted or burned."
+
+def account_age_days(user):
+    """Account age in days from user['joined'], or None if there's no join stamp (legacy users)."""
+    joined = (user or {}).get("joined")
+    if not joined:
+        return None
+    return (time.time() - float(joined)) / 86400
+
+def is_new_player(user) -> bool:
+    age = account_age_days(user)
+    return age is not None and age < NEW_PLAYER_DAYS
+
+def can_claim_welcome_gift(user) -> bool:
+    """Under WELCOME_GIFT_DAYS old and not claimed yet. (No join stamp = legacy user = not eligible.)"""
+    age = account_age_days(user)
+    return age is not None and age < WELCOME_GIFT_DAYS and not (user or {}).get("welcome_gift")
+
+def is_first_card_bound(user: dict, card_id) -> bool:
+    """True when the only copy of card_id the user still holds is their bound First Card
+    (user['first_card']). Extra copies of the same card stay free to sell/trade/gift/burn."""
+    if not user or str(user.get("first_card")) != str(card_id):
+        return False
+    return user.get("cards", {}).get(card_id, {}).get("amount", 0) <= 1
 
 # ==========================================
 # STOCK MARKET CONFIGURATION
@@ -153,6 +184,15 @@ DB_SAVE_INTERVAL = 5
 # ── In-memory state (Mutable, preserve references) ───────────────────────────
 group_counters = {}
 active_drops   = {} # Maps chat_id -> dict {"card_id": str, "time": float, "message_id": int}
+
+# Shard drops: now and then a drop is a pile of shards instead of a card.
+active_shard_drops = {}   # chat_id -> {"message_id", "time", "reward", "slots", "claimed": [(uid, name)]}
+SHARD_DROP_CHANCE        = 0.05    # chance that a drop is a shard drop instead of a card
+SHARD_DROP_REWARD        = 2500    # shards each claimer receives
+SHARD_DROP_SLOTS         = 3       # how many players can claim one drop
+SHARD_DROP_MIN_MESSAGES  = 30      # messages a user must have sent in that group to claim
+SHARD_DROP_EXPIRE_SECS   = 600     # unclaimed drops disappear after 10 minutes
+SHARD_DROP_IMAGE_URL     = "https://i.ibb.co/nqMgQv1H/file-0000000033f8821185db0e3d59ab06e4.png"
 bot_start_time = time.time()
 total_messages = 0
 
@@ -474,6 +514,7 @@ def ensure_user(user_id, name, username=None) -> dict:
             "joined": int(time.time()), 
             "sort_pref": "default",
             "nexus_shards": 0,
+            "redeem_shards": 0,
             "last_daily": 0,
             "last_weekly": 0,
             "roll_count": 0,
@@ -514,6 +555,9 @@ def ensure_user(user_id, name, username=None) -> dict:
             updated = True
         if "nexus_shards" not in db["users"][uid]:
             db["users"][uid]["nexus_shards"] = 0
+            updated = True
+        if "redeem_shards" not in db["users"][uid]:
+            db["users"][uid]["redeem_shards"] = 0
             updated = True
         if "last_daily" not in db["users"][uid]:
             db["users"][uid]["last_daily"] = 0
@@ -597,6 +641,46 @@ def ensure_user(user_id, name, username=None) -> dict:
 
         if updated: save_db()
     return db
+
+# ==========================================
+# REDEEM SHARDS (separate, non-transferable balance)
+# ==========================================
+# - Stored per user in user["redeem_shards"] (separate from user["nexus_shards"]).
+# - Comes ONLY from /redeem promo codes.
+# - Can be spent ONLY in the online Store (cards + paid refresh) and in Mines.
+# - Never usable for /sgive, the offline marketplace, or anything that pays another user.
+# - Mines bets funded by Redeem Shards pay their winnings back as Redeem Shards
+#   (same share as the bet), so Mines can't be used to turn them into normal shards.
+BONUS_KEY = "redeem_shards"
+
+def get_bonus(user: dict) -> int:
+    return int(user.get(BONUS_KEY, 0) or 0)
+
+def add_bonus(user: dict, amount: int) -> None:
+    user[BONUS_KEY] = get_bonus(user) + int(amount)
+
+def spendable_shards(user: dict) -> int:
+    """Total usable in Store / Mines = redeem shards + normal shards."""
+    return get_bonus(user) + int(user.get("nexus_shards", 0) or 0)
+
+def spend_shards(user: dict, amount: int):
+    """Take `amount` (redeem shards first, then normal shards).
+    Returns (bonus_used, real_used), or None if the user can't afford it (nothing is changed)."""
+    if amount < 0 or spendable_shards(user) < amount:
+        return None
+    bonus_used = min(get_bonus(user), amount)
+    real_used = amount - bonus_used
+    user[BONUS_KEY] = get_bonus(user) - bonus_used
+    user["nexus_shards"] = int(user.get("nexus_shards", 0) or 0) - real_used
+    return bonus_used, real_used
+
+def credit_payout(user: dict, payout: int, bet: int, bonus_part: int) -> None:
+    """Pay a Mines win back in the same mix the bet was paid in."""
+    bonus_part = max(0, min(int(bonus_part or 0), bet))
+    bonus_share = (payout * bonus_part // bet) if bet > 0 else 0
+    if bonus_share:
+        add_bonus(user, bonus_share)
+    user["nexus_shards"] = int(user.get("nexus_shards", 0) or 0) + (payout - bonus_share)
 
 def ensure_group(chat_id, chat_title):
     db  = load_db()

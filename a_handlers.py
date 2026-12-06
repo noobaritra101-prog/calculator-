@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from aiogram import F
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto, FSInputFile
 from aiogram.filters import Command, CommandObject
-from aiogram.enums import ParseMode, ChatType
+from aiogram.enums import ParseMode, ChatType, ButtonStyle
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest
 
 import config # 👈 FIXED: Added the missing config import
@@ -29,10 +29,10 @@ from config import (
     is_ghost_banned, is_shadow_banned, ensure_user,
     parse_gban_duration_token, format_duration_seconds,
     log_gban_to_public, log_gunban_to_public, # 👈 Added
-    QUERY_GROUP_ID, active_drops
+    QUERY_GROUP_ID, active_drops, get_bonus
 )
 
-from handlers import trigger_drop, _seed_builtin_promos
+from handlers import _seed_builtin_promos
 
 # deck.py owns the ad-reward system and its shared error logger — reuse the
 # same objects here rather than duplicating them, so /dlog and /bug read the
@@ -175,7 +175,7 @@ async def bug_cmd(message: Message, command: CommandObject):
         progress = user_data.get("ad_progress", {}) if isinstance(user_data.get("ad_progress"), dict) else {}
         uid_int = int(target_uid)
         lines.append(f"<b>DB key:</b> <code>{actual_key}</code> ({type(actual_key).__name__})")
-        lines.append(f"<b>Cards owned:</b> {len(cards)}  |  <b>Shards:</b> {user_data.get('nexus_shards', 0)}")
+        lines.append(f"<b>Cards owned:</b> {len(cards)}  |  <b>Shards:</b> {user_data.get('nexus_shards', 0)}  |  <b>Redeem Shards:</b> {get_bonus(user_data)}")
         lines.append(f"<b>Ghost banned:</b> {is_ghost_banned(uid_int)}  |  <b>Shadow banned:</b> {is_shadow_banned(uid_int)}")
         lines.append(
             f"<b>Ad progress:</b> {progress.get('watched', 0)}/{ADSGRAM_ADS_PER_CYCLE} "
@@ -1040,40 +1040,6 @@ async def edit_card(message: Message, command: CommandObject):
     await message.reply(f"✅ Card <code>{card_id}</code> updated successfully!\n\n" + log_text + log_warn, parse_mode=ParseMode.HTML)
 
 # ==========================================
-# /forcedrop IMPLEMENTATION
-# ==========================================
-@main_router.message(Command("forcedrop"))
-async def force_drop_cmd(message: Message, command: CommandObject):
-    if message.from_user.id not in ADMIN_IDS: return
-    try: await message.delete()
-    except Exception: pass
-
-    db = load_db()
-    if not db.get("global_cards"):
-        await message.reply("⚠️ No cards in database. Use <code>/add_card</code> first.", parse_mode=ParseMode.HTML)
-        return
-
-    if message.chat.type == ChatType.PRIVATE:
-        if not command.args:
-            await message.reply(
-                "<b>「 FORCE DROP ぁ 」</b>\n"
-                "━━━━━━━━━━━━━━━━━━━\n"
-                "In DM, provide the group ID:\n"
-                "<code>/forcedrop -100XXXXXXXXXX</code>\n"
-                "━━━━━━━━━━━━━━━━━━━",
-                parse_mode=ParseMode.HTML
-            )
-            return
-        try: target_chat = int(command.args.split()[0])
-        except ValueError:
-            await message.reply("⚠️ Invalid chat ID.", parse_mode=ParseMode.HTML)
-            return
-        await trigger_drop(target_chat)
-        await message.reply(f"✅ Drop triggered in <code>{target_chat}</code>", parse_mode=ParseMode.HTML)
-    else:
-        await trigger_drop(message.chat.id)
-
-# ==========================================
 # SYSTEM METRICS AND AUDITING
 # ==========================================
 def get_botstats_content() -> tuple[str, InlineKeyboardMarkup]:
@@ -1096,6 +1062,7 @@ def get_botstats_content() -> tuple[str, InlineKeyboardMarkup]:
     rarity_text = "\n".join(rarity_lines)
 
     total_shards_circulating = sum(u.get("nexus_shards", 0) for u in db["users"].values())
+    total_redeem_circulating = sum(get_bonus(u) for u in db["users"].values())
     total_cards_circulating = sum(
         card.get("amount", 0)
         for u in db["users"].values()
@@ -1115,6 +1082,7 @@ def get_botstats_content() -> tuple[str, InlineKeyboardMarkup]:
         f"  └ Total Groups: <code>{len(db['groups'])}</code>\n\n"
         "<b>Economy</b>\n"
         f"  ├ Shards in Circulation: <code>{total_shards_circulating:,}</code> 💠\n"
+        f"  ├ Redeem Shards Held: <code>{total_redeem_circulating:,}</code> 💠\n"
         f"  └ Cards in Circulation: <code>{total_cards_circulating:,}</code>\n\n"
         "<b>Rarity Distribution</b>\n"
         f"{rarity_text}\n"
@@ -1629,41 +1597,112 @@ async def global_bans_list(message: Message):
     text += "━━━━━━━━━━━━━━━━━━━"
     await message.reply(text, parse_mode=ParseMode.HTML)
 
-def build_admin_help_text() -> str:
-    """Builds the full admin help guide shown by /a_help."""
+ADMIN_HELP_CATEGORIES = [
+    ("cards",   "Cards"),
+    ("users",   "Users"),
+    ("economy", "Economy"),
+    ("games",   "Games"),
+    ("system",  "System"),
+]
+
+
+def build_admin_help_text(page: str = "main") -> str:
+    """Admin guide shown by /a_help, split into pages so no page nears Telegram's length limit."""
+    if page == "cards":
+        return (
+            "<b>ADMIN - CARDS</b>\n\n"
+            "/add_card Character|Anime|Rarity - Upload a new card (reply to the photo)\n"
+            "/edit_card DB-ID | Name | Anime | Rarity - Edit a card's details or image\n"
+            "/remove_card [ID] - Remove a card from the global database\n"
+            "/cards - Browse the global card database\n"
+            "/check_db_dupes - Find duplicate cards in the database\n"
+            "/lock_drop [anime] - Stop a series from dropping\n"
+            "/unlock_drop [anime] - Let a locked series drop again\n"
+            "/hide on|off [anime] - Show or hide a series in /cardlists\n"
+            "/hide status - List series hidden from /cardlists\n"
+            "/up [mode] - Update interface images (reply to an image): st, hp, lb, sm, store, onst, offst\n"
+            "/ab, /eb, /rb, /lbanner - Add, edit, remove and list profile banners\n"
+            "/set_default [banner_id] - Set the default banner\n"
+            "/lock_banner, /unlock_banner - Lock or unlock a banner\n"
+            "/sundaycard - Manage Sunday Special cards (list, add, remove; DM only)\n"
+            "/star_give, /star_remove [user_id | card_id], /star_cards - Manage Star cards (owner only)"
+        )
+    if page == "users":
+        return (
+            "<b>ADMIN - USERS</b>\n\n"
+            "/check [id / @user / card name] - Inspect a user or a card (card view has an owners list)\n"
+            "/info - Browse all players and groups\n"
+            "/gban, /gunban [reply / id / @user] - Restrict or unrestrict a user globally\n"
+            "/gbans - List globally restricted users\n"
+            "/sban, /sunban [reply / id / @user] - Mute or unmute a user\n"
+            "/sbans - List muted users\n"
+            "/stban, /stunban [reply / id / @user] - Ban or unban a user from the stock market\n"
+            "/stblist - List stock market bans\n"
+            "/vlog [reply / id / @user] - View a user's activity log\n"
+            "/bug [user_id] - Run a bug report for a user (DM only)"
+        )
+    if page == "economy":
+        return (
+            "<b>ADMIN - ECONOMY</b>\n\n"
+            "/add_promo - Create a promo code (shard rewards are Redeem Shards)\n"
+            "/list_promos - View all active promo codes\n"
+            "/del_promo [code] - Delete a promo code\n"
+            "/store_stats - Store statistics (DM only)\n"
+            "/stockstats - Stock market statistics\n"
+            "/fad on|off - For 24 hours, airdrop daily cards roll Divine\n"
+            "/resetads - Reset today's ad progress for everyone\n"
+            "/fcrash [symbol] - Force a stock crash (owner only)\n"
+            "/fopen market - Force the stock market open (owner only)"
+        )
+    if page == "games":
+        return (
+            "<b>ADMIN - GAMES</b>\n\n"
+            "/gmstats - Mines global statistics\n"
+            "/imm - Set the Mines background (reply to an image)\n"
+            "/vstats - Versus statistics\n"
+            "/vim - Set the Versus board image (reply to an image)\n"
+            "/tstats - Tree Climb statistics\n"
+            "/scr_stats - Scramble statistics (DM only)\n"
+            "/adstats - Ad statistics"
+        )
+    if page == "system":
+        return (
+            "<b>ADMIN - SYSTEM</b>\n\n"
+            "/botstats - Live bot statistics\n"
+            "/ping - Measure current latency\n"
+            "/refresh - Hard reload of the process and modules\n"
+            "/backup - Force a backup upload\n"
+            "/import - Import data from a JSON file (reply to the file)\n"
+            "/eval [code] - Run Python and edit database variables\n"
+            "/cleangroups - Clean records of inactive or kicked groups\n"
+            "/adl - Download the admin activity log\n"
+            "/dlog - Download the error log\n"
+            "/bnxcast [mode] - Broadcast a replied message (users, gcs, all, fusers, fgcs, fall)\n"
+            "/aq [QryID] [answer] - Answer a user question\n"
+            "/nansq - List unanswered questions\n"
+            "/a_help - Show this guide"
+        )
     return (
-        "<b>「 🛡️ ADMIN SYSTEM HELP 」\n"
-        "━━〔 ⟡ 管理指令 ⟡ 〕━━</b>\n\n"
-        "<b>➷ /a_help\n〻 View this admin guide\n\n"
-        "➷ /up [mode] (reply img)\n〻 Update interface images (st/hp/lb/sm/store/onst/offst)\n\n"
-        "➷ /add_card Character|Anime|Rarity\n〻 Upload a new card image (reply to photo)\n\n"
-        "➷ /edit_card DB-ID | Name | Anime | Rarity\n〻 Edit an existing card's details/image\n\n"
-        "➷ /remove_card [ID]\n〻 Remove card from global db & GC\n\n"
-        "➷ /forcedrop\n〻 Manually trigger a drop in chat\n\n"
-        "➷ /backup\n〻 Force instant backup upload\n\n"
-        "➷ /import (reply to file)\n〻 Import data from JSON DB\n\n"
-        "➷ /eval [code]\n〻 Run raw Python executions and manipulate DB variables\n\n"
-        "➷ /ping\n〻 Measure current engine latency [Admin Only]\n\n"
-        "➷ /refresh\n〻 Perform a hard reload of process and script modules\n\n"
-        "➷ /cleangroups\n〻 Clean database records for inactive/kicked chats\n\n"
-        "➷ /info\n〻 Interactive DB player & group list\n\n"
-        "➷ /check [ID / Name]\n〻 Interactively inspect user or global card profiles [Admin Only]\n\n"
-        "➷ /cards\n〻 Browse global database [Admin Only]\n\n"
-        "➷ /ab / /eb / /rb / /lbanner / /set_default / /lock_banner / /unlock_banner\n〻 Manage the profile banner pool [Admin Only]\n\n"
-        "➷ /add_promo\n〻 Generate promo codes [Admin Only]\n\n"
-        "➷ /list_promos\n〻 View all active promotional codes [Admin Only]\n\n"
-        "➷ /del_promo [Code]\n〻 Delete an active promotional code [Admin Only]\n\n"
-        "➷ /gban /gunban &lt;reply/id/@user&gt;\n〻 Restrict user globally\n\n"
-        "➷ /gbans\n〻 List globally restricted users\n\n"
-        "➷ /sban /sunban &lt;reply/id/@user&gt;\n〻 Mute user temporarily\n\n"
-        "➷ /sbans\n〻 List muted users\n\n"
-        "➷ /lock_drop &lt;anime name&gt;\n〻 Prevent a specific anime series from appearing in drops\n\n"
-        "➷ /unlock_drop &lt;anime name&gt;\n〻 Re-enable drops for a previously locked anime series\n\n"
-        "➷ /hide on|off &lt;anime name&gt;\n〻 Show/hide a series from the /cardlists browser\n\n"
-        "➷ /hide status\n〻 List all anime series currently hidden from /cardlists\n\n"
-        "➷ /bnxcast [mode] (reply to msg)\n〻 Broadcast/forward a message to users/groups/all</b>\n"
-        "━━━━━━━━━━━━━━━━━━━"
+        "<b>ADMIN COMMANDS</b>\n\n"
+        "Pick a category below.\n\n"
+        "Cards - cards, drops, banners and Sunday Specials\n"
+        "Users - lookups, bans and logs\n"
+        "Economy - promo codes, store, stocks and ads\n"
+        "Games - game statistics and images\n"
+        "System - bot status, backups, broadcast and queries"
     )
+
+
+def build_admin_help_keyboard(owner_id, page: str = "main") -> InlineKeyboardMarkup:
+    close_btn = InlineKeyboardButton(text="Close", callback_data=f"close_msg|{owner_id}", style=ButtonStyle.DANGER)
+    if page == "main":
+        btns = [InlineKeyboardButton(text=label, callback_data=f"ahelp|{owner_id}|{key}", style=ButtonStyle.PRIMARY)
+                for key, label in ADMIN_HELP_CATEGORIES]
+        return InlineKeyboardMarkup(inline_keyboard=[btns[0:2], btns[2:4], btns[4:5], [close_btn]])
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Back", callback_data=f"ahelp|{owner_id}|main", style=ButtonStyle.PRIMARY),
+        close_btn,
+    ]])
 
 # ==========================================
 # BROADCAST SYSTEM (/bnxcast) [ADMIN ONLY]
@@ -2030,9 +2069,36 @@ async def star_cards_cmd(message: Message):
 @main_router.message(Command("a_help"))
 async def admin_help_cmd(message: Message):
     if message.from_user.id not in ADMIN_IDS: return
-    text = build_admin_help_text()
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✕ Close", callback_data="close_msg")]])
-    await message.reply(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    await message.reply(
+        build_admin_help_text(),
+        reply_markup=build_admin_help_keyboard(message.from_user.id),
+        parse_mode=ParseMode.HTML
+    )
+
+
+@main_router.callback_query(F.data.startswith("ahelp|"))
+async def admin_help_cb(cq: CallbackQuery):
+    if cq.from_user.id not in ADMIN_IDS:
+        await cq.answer("Restricted to administrators.", show_alert=True)
+        return
+
+    parts = cq.data.split("|")
+    if len(parts) != 3 or parts[2] not in ("main", *[k for k, _ in ADMIN_HELP_CATEGORIES]):
+        await cq.answer()
+        return
+    if str(cq.from_user.id) != parts[1]:
+        await cq.answer("This menu is not for you!", show_alert=True)
+        return
+
+    try:
+        await cq.message.edit_text(
+            build_admin_help_text(parts[2]),
+            reply_markup=build_admin_help_keyboard(cq.from_user.id, parts[2]),
+            parse_mode=ParseMode.HTML
+        )
+    except TelegramBadRequest:
+        pass
+    await cq.answer()
 
 # ==========================================
 # PROMOTIONAL CODES MANAGER (/add_promo) [ADMIN ONLY]
@@ -2047,7 +2113,7 @@ async def add_promo_cmd(message: Message, command: CommandObject):
             "⚠️ <b>Usage:</b>\n"
             "<code>/add_promo CODE max_claims reward1 [reward2] ...</code>\n\n"
             "<b>Reward String Formats:</b>\n"
-            "• 💠 <b>Shards:</b> <code>shards:amount</code> (Example: <code>shards:500</code>)\n"
+            "• 💠 <b>Redeem Shards:</b> <code>shards:amount</code> (Example: <code>shards:500</code>) — Store &amp; Mines only, not transferable\n"
             "• 🎴 <b>Cards:</b> <code>card:Rarity:quantity</code> (Example: <code>card:Divine:1</code>)\n"
             "• 🖼️ <b>Banner:</b> <code>banner:amount:id</code> — <code>id</code> is a specific banner ID "
             "(see /lbanner) or <code>r</code> for a random non-default banner (Example: <code>banner:1:r</code>)\n\n"
@@ -2166,7 +2232,7 @@ async def add_promo_cmd(message: Message, command: CommandObject):
     reward_descriptions = []
     for r in rewards:
         if r["type"] == "shards":
-            reward_descriptions.append(f"• 💠 <b>Nexus Shards:</b> +{r['shards']}")
+            reward_descriptions.append(f"• 💠 <b>Redeem Shards:</b> +{r['shards']}")
         elif r["type"] == "banner":
             target_desc = "Random (non-default)" if r["banner_id"] == "r" else f"ID {r['banner_id']}"
             reward_descriptions.append(f"• 🖼️ <b>Banner:</b> x{r['amount']} ({target_desc})")
@@ -2208,7 +2274,7 @@ async def list_promos_cmd(message: Message):
         if "rewards" in data:
             for r in data["rewards"]:
                 if r["type"] == "shards":
-                    rewards_summary.append(f"💠 {r['shards']} Shards")
+                    rewards_summary.append(f"💠 {r['shards']} Redeem Shards")
                 elif r["type"] == "banner":
                     target_desc = "Random" if r.get("banner_id") == "r" else f"ID {r.get('banner_id')}"
                     rewards_summary.append(f"🖼️ x{r['amount']} Banner ({target_desc})")
@@ -2218,7 +2284,7 @@ async def list_promos_cmd(message: Message):
                     rewards_summary.append(f"🎴 x{r['amount']} {r['rarity']}")
         else:
             if data.get("type") == "shards":
-                rewards_summary.append(f"💠 {data.get('shards', 0)} Shards")
+                rewards_summary.append(f"💠 {data.get('shards', 0)} Redeem Shards")
             else:
                 rewards_summary.append(f"🎴 x{data.get('amount', 1)} {data.get('rarity')}")
                 
@@ -2393,16 +2459,123 @@ async def anime_list_page_cb(cq: CallbackQuery):
 # ==========================================
 # UNIVERSAL INSPECTOR (/check) [ADMIN ONLY]
 # ==========================================
+CHECK_OWNERS_BUDGET = 800   # characters of owner rows per page (photo captions are capped at 1024)
+
+
+def _check_card_view(db: dict, cid: str, cdata: dict):
+    holders = [u.get("cards", {}).get(cid, {}).get("amount", 0) for u in db["users"].values()]
+    owners_count = sum(1 for a in holders if a > 0)
+    total_copies = sum(holders)
+    text = (
+        "<b>CARD LOOKUP</b>\n\n"
+        f"Card ID: <code>{cid}</code>\n"
+        f"Name: <b>{_html_esc(str(cdata['name']))}</b>\n"
+        f"Anime: {_html_esc(str(cdata.get('anime', 'Unknown')))}\n"
+        f"Rarity: <b>{format_rarity(cdata['rarity'])}</b>\n"
+        f"Unique Owners: <code>{owners_count}</code>\n"
+        f"Circulation: <code>{total_copies}</code> copies"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Check All Owners", callback_data=f"chk_own|{cid}|0", style=ButtonStyle.SUCCESS)
+    ]])
+    return text, kb
+
+
+def _check_split_pages(rows: list) -> list:
+    pages, cur, size = [], [], 0
+    for r in rows:
+        if cur and size + len(r) + 1 > CHECK_OWNERS_BUDGET:
+            pages.append(cur)
+            cur, size = [], 0
+        cur.append(r)
+        size += len(r) + 1
+    if cur:
+        pages.append(cur)
+    return pages or [[]]
+
+
+def _check_owners_view(db: dict, cid: str, page: int):
+    cdata = db.get("global_cards", {}).get(cid)
+    if not cdata:
+        return None
+    owners = []
+    for uid, u in db["users"].items():
+        amt = u.get("cards", {}).get(cid, {}).get("amount", 0)
+        if amt > 0:
+            owners.append((amt, str(u.get("name", "Unknown")), uid))
+    owners.sort(key=lambda x: (-x[0], x[1].lower()))
+    total_copies = sum(o[0] for o in owners)
+    rows = [f"{i}. {_html_esc(name[:24])} (<code>{uid}</code>) x{amt}"
+            for i, (amt, name, uid) in enumerate(owners, 1)]
+
+    pages = _check_split_pages(rows)
+    page = max(0, min(page, len(pages) - 1))
+
+    text = (
+        f"<b>OWNERS - {_html_esc(str(cdata['name']))}</b>\n"
+        f"Card ID: <code>{cid}</code>\n"
+        f"{len(owners)} owners, {total_copies} copies\n"
+    )
+    if len(pages) > 1:
+        text += f"Page {page + 1}/{len(pages)}\n"
+    text += "\n" + ("\n".join(pages[page]) if rows else "No one owns this card.")
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="« Prev", callback_data=f"chk_own|{cid}|{page - 1}", style=ButtonStyle.PRIMARY))
+    if page < len(pages) - 1:
+        nav.append(InlineKeyboardButton(text="Next »", callback_data=f"chk_own|{cid}|{page + 1}", style=ButtonStyle.PRIMARY))
+    kb_rows = [nav] if nav else []
+    kb_rows.append([InlineKeyboardButton(text="Back", callback_data=f"chk_card|{cid}", style=ButtonStyle.DANGER)])
+    return text, InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+async def _check_edit(cq: CallbackQuery, text: str, kb: InlineKeyboardMarkup):
+    try:
+        if cq.message.photo:
+            await cq.message.edit_caption(caption=text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        else:
+            await cq.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    except TelegramBadRequest:
+        pass   # "message is not modified"
+    await cq.answer()
+
+
+@main_router.callback_query(F.data.startswith(("chk_own|", "chk_card|")))
+async def check_card_cb(cq: CallbackQuery):
+    if cq.from_user.id not in ADMIN_IDS:
+        await cq.answer("Restricted to administrators.", show_alert=True)
+        return
+
+    parts = cq.data.split("|")
+    cid = parts[1]
+    db = load_db()
+    cdata = db.get("global_cards", {}).get(cid)
+    if not cdata:
+        await cq.answer("This card no longer exists.", show_alert=True)
+        return
+
+    if parts[0] == "chk_card":
+        text, kb = _check_card_view(db, cid, cdata)
+    else:
+        try:
+            page = int(parts[2])
+        except (IndexError, ValueError):
+            page = 0
+        text, kb = _check_owners_view(db, cid, page)
+    await _check_edit(cq, text, kb)
+
+
 @main_router.message(Command("check"))
 async def check_cmd(message: Message, command: CommandObject):
     if message.from_user.id not in ADMIN_IDS: return
-    
+
     if not command.args:
         await message.reply(
-            "⚠️ <b>Usage:</b>\n"
-            "• <code>/check &lt;user_id / @username&gt;</code> - Inspect user profile\n"
-            "• <code>/check &lt;card name&gt;</code> - Inspect global card details\n"
-            "• Or reply to a user message with <code>/check</code>", 
+            "<b>Usage:</b>\n"
+            "/check &lt;user_id / @username&gt; - Inspect a user profile\n"
+            "/check &lt;card name&gt; - Inspect a card and see its owners\n"
+            "Or reply to a user's message with /check",
             parse_mode=ParseMode.HTML
         )
         return
@@ -2416,61 +2589,62 @@ async def check_cmd(message: Message, command: CommandObject):
         u_data = db["users"][str(uid)]
         cards = u_data.get("cards", {})
 
-        # Banner ownership + selection — mirrors get_active_banner_id()'s
-        # precedence (personal pick, only if still owned & on disk, else
-        # the global default) so this matches what the user's /profile
-        # actually shows.
+        # Banner ownership + selection — mirrors get_active_banner_id()'s precedence
+        # (personal pick, only if still owned & on disk, else the global default).
         owned_banners = {bid: m for bid, m in u_data.get("banners", {}).items() if m.get("amount", 0) > 0}
         active_banner_id = get_active_banner_id(db, uid)
         all_banners_db = db.get("banners", {})
-        default_id = db.get("settings", {}).get("default_banner_id")
 
         if active_banner_id and active_banner_id in all_banners_db:
             active_name = all_banners_db[active_banner_id].get("name", "Unnamed")
             source = "personal pick" if active_banner_id == u_data.get("current_banner_id") else "server default"
-            banner_line = f"<code>{active_banner_id}</code> ┊ {active_name} ({source})"
+            banner_line = f"<code>{active_banner_id}</code> - {_html_esc(str(active_name))} ({source})"
         else:
             banner_line = "None"
 
+        first_id = u_data.get("first_card")
+        first_line = ""
+        if first_id:
+            fname = db.get("global_cards", {}).get(str(first_id), {}).get("name", "Unknown")
+            first_line = f"First Card: {_html_esc(str(fname))}\n"
+
         text = (
-            f"<b>「 👤 USER REGISTRY PROFILE 」</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━\n\n"
-            f"<blockquote><i>Database record tracking profile indices.</i></blockquote>\n\n"
-            f"• 🆔 <b>User ID:</b> <code>{uid}</code>\n"
-            f"• 👤 <b>Mention:</b> {get_mention(uid, name)}\n"
-            f"• 🎴 <b>Unique Items:</b> <code>{len(cards)}</code>\n"
-            f"• 📦 <b>Claims:</b> <code>{u_data.get('total_claimed', 0)}</code>\n"
-            f"• 💠 <b>Shards:</b> <code>{u_data.get('nexus_shards', 0)}</code>\n"
-            f"• 🖼️ <b>Active Banner:</b> {banner_line}\n"
-            f"• 🎨 <b>Banners Owned:</b> <code>{len(owned_banners)}</code>\n"
-            f"• 👻 <b>Global Ban:</b> <i>{'Flagged 🔴' if int(uid) in config.ghost_banned else 'Clear 🟢'}</i>\n"
-            f"• 🔇 <b>Shadow Mute:</b> <i>{'Muted 🔴' if config.is_shadow_banned(int(uid)) else 'Clear 🟢'}</i>\n"
-            f"━━━━━━━━━━━━━━━━━━━"
+            "<b>USER PROFILE</b>\n\n"
+            f"User ID: <code>{uid}</code>\n"
+            f"Mention: {get_mention(uid, name)}\n"
+            f"Unique Cards: <code>{len(cards)}</code>\n"
+            f"Claims: <code>{u_data.get('total_claimed', 0)}</code>\n"
+            f"Shards: <code>{u_data.get('nexus_shards', 0)}</code>\n"
+            f"Redeem Shards: <code>{get_bonus(u_data)}</code>\n"
+            f"{first_line}"
+            f"Active Banner: {banner_line}\n"
+            f"Banners Owned: <code>{len(owned_banners)}</code>\n"
+            f"Global Ban: {'Flagged' if int(uid) in config.ghost_banned else 'Clear'}\n"
+            f"Shadow Mute: {'Muted' if config.is_shadow_banned(int(uid)) else 'Clear'}"
         )
 
         if owned_banners:
-            text += "\n\n<b>🖼️ Owned Banners:</b>\n"
+            text += "\n\n<b>Owned Banners:</b>\n"
             for bid, meta in sorted(owned_banners.items(), key=lambda x: int(x[0])):
                 bname = all_banners_db.get(bid, {}).get("name", "Unknown/Removed")
-                marker = " ★" if bid == u_data.get("current_banner_id") else ""
-                text += f" • <code>{bid}</code> ┊ {bname} x{meta.get('amount', 0)}{marker}\n"
+                marker = " (current)" if bid == u_data.get("current_banner_id") else ""
+                text += f"- <code>{bid}</code> {_html_esc(str(bname))} x{meta.get('amount', 0)}{marker}\n"
 
         if cards:
-            text += "\n\n<b>🎴 Sample Inventory:</b>\n"
+            text += "\n<b>Sample Inventory:</b>\n"
             sorted_cards = sorted(cards.items(), key=lambda x: format_rarity(x[1]["rarity"]))
             for cid, cdata in sorted_cards[:15]:
-                rar = format_rarity(cdata["rarity"])
-                text += f" • <b>{cdata['name']}</b> ({rar}) x{cdata['amount']}\n"
+                text += f"- {_html_esc(str(cdata['name']))} ({format_rarity(cdata['rarity'])}) x{cdata['amount']}\n"
             if len(sorted_cards) > 15:
-                text += f" <i>...and {len(sorted_cards) - 15} more unique cards.</i>"
-                
+                text += f"...and {len(sorted_cards) - 15} more unique cards."
+
         await message.reply(text, parse_mode=ParseMode.HTML)
         return
 
     # 2. Inspect Card Path (Fuzzy Matching)
     query_lower = query.lower()
     global_cards = db.get("global_cards", {})
-    
+
     best_match = None
     best_ratio = 0.0
 
@@ -2492,31 +2666,15 @@ async def check_cmd(message: Message, command: CommandObject):
 
     if best_match:
         cid, cdata = best_match
-        display_rarity = format_rarity(cdata["rarity"])
-        
-        owners_count = sum(1 for u in db["users"].values() if cid in u.get("cards", {}))
-        total_copies = sum(u.get("cards", {}).get(cid, {}).get("amount", 0) for u in db["users"].values())
-
-        card_text = (
-            f"<b>「 🎴 CARD REFERENCE LOOKUP 」</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━\n\n"
-            f"• 🆔 <b>Card ID:</b> <code>{cid}</code>\n"
-            f"• 👤 <b>Name:</b> <b>{cdata['name']}</b>\n"
-            f"• 📺 <b>Anime:</b> <i>{cdata.get('anime', 'Unknown')}</i>\n"
-            f"• 🌟 <b>Rarity:</b> <b>{display_rarity}</b>\n"
-            f"• 👥 <b>Unique Owners:</b> <code>{owners_count}</code> players\n"
-            f"• 📦 <b>Circulation:</b> <code>{total_copies} copies</code>\n"
-            f"━━━━━━━━━━━━━━━━━━━"
-        )
-        
+        card_text, kb = _check_card_view(db, cid, cdata)
         try:
-            await message.reply_photo(photo=cdata["file_id"], caption=card_text, parse_mode=ParseMode.HTML)
+            await message.reply_photo(photo=cdata["file_id"], caption=card_text, reply_markup=kb, parse_mode=ParseMode.HTML)
         except Exception:
-            await message.reply(card_text, parse_mode=ParseMode.HTML)
+            await message.reply(card_text, reply_markup=kb, parse_mode=ParseMode.HTML)
         return
 
     await message.reply(
-        f"No registered users or card titles match the query: <b>{query}</b>.", 
+        f"No registered users or card titles match the query: <b>{_html_esc(query)}</b>.",
         parse_mode=ParseMode.HTML
     )
 

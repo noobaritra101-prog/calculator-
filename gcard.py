@@ -31,7 +31,9 @@ from config import (
 # GUESS-THE-CARD MINIGAME SETTINGS
 # ==========================================
 GCARD_ROUND_TIMEOUT_SECS = 45      # time players have to guess before reveal
-GCARD_REWARD_PER_GUESS   = 50      # shards awarded per correct guess
+GCARD_REWARD_FULL        = 80      # full name guessed correctly
+GCARD_REWARD_TYPO        = 50      # full name guessed with a spelling mistake
+GCARD_REWARD_HALF        = 40      # only part of the name (e.g. first or last name)
 
 
 # ── Card pool (same idea as Scramble) ────────────────────────────────────────
@@ -400,33 +402,24 @@ async def gcard_plain_guess_listener(message: Message):
     query = message.text.lower().strip()
 
     # Split targets into distinct alphanumeric parts to handle component guesses
-    target_parts = re.findall(r'\b\w+\b', target_name)
-    
-    matched = False
-    
-    # 1. Direct match on the complete phrase
-    if query == target_name:
-        matched = True
-    elif len(query) >= 3:
-        # 2. Check if query matches any specific sub-part of the card name
-        for part in target_parts:
-            if len(part) < 3:
-                continue
-            # Exact match with a component part
-            if query == part or part in query:
-                matched = True
-                break
-            # Fuzzy match with an individual component part
-            if difflib.SequenceMatcher(None, query, part).ratio() > 0.75:
-                matched = True
-                break
-        
-        # 3. Overall fuzzy match against the full combined name
-        if not matched:
-            if difflib.SequenceMatcher(None, query, target_name).ratio() > 0.70:
-                matched = True
+    target_parts = [p for p in re.findall(r'\b\w+\b', target_name) if len(p) >= 3]
+    tokens       = re.findall(r'\b\w+\b', query)
 
-    if not matched:
+    # Work out how good the guess is: "full" > "typo" (full name, misspelled) > "half" (part of the name)
+    tier = None
+    if query == target_name or re.search(rf'\b{re.escape(target_name)}\b', query):
+        tier = "full"
+    elif len(query) >= 3:
+        if len(tokens) == 1 and tokens[0] in target_parts:
+            tier = "half"                                   # exactly one part of the name, e.g. just the first name
+        elif difflib.SequenceMatcher(None, query, target_name).ratio() > 0.70:
+            tier = "typo"                                   # the whole name, spelled wrong
+        elif any(t in target_parts for t in tokens):
+            tier = "half"                                   # a correct part of the name inside a longer message
+        elif any(difflib.SequenceMatcher(None, query, p).ratio() > 0.75 for p in target_parts):
+            tier = "half"                                   # a misspelled part of the name
+
+    if tier is None:
         return  # wrong/unrelated message — stay silent, don't spam the chat
 
     time_taken = round(time.time() - start_time, 2)
@@ -446,8 +439,10 @@ async def gcard_plain_guess_listener(message: Message):
 
     current_rewarded_today = g_rewards.get("shards", 0)
     reward_amount = 0
+    base_reward = {"full": GCARD_REWARD_FULL, "typo": GCARD_REWARD_TYPO, "half": GCARD_REWARD_HALF}[tier]
+    guess_label = {"full": "Full name", "typo": "Close spelling", "half": "Half name"}[tier]
     if current_rewarded_today < DAILY_MINIGAME_REWARD_CAP:
-        reward_amount = min(GCARD_REWARD_PER_GUESS, DAILY_MINIGAME_REWARD_CAP - current_rewarded_today)
+        reward_amount = min(base_reward, DAILY_MINIGAME_REWARD_CAP - current_rewarded_today)
         user_data["nexus_shards"] = user_data.get("nexus_shards", 0) + reward_amount
         g_rewards["shards"] = current_rewarded_today + reward_amount
 
@@ -476,7 +471,7 @@ async def gcard_plain_guess_listener(message: Message):
     save_db()
 
     if reward_amount > 0:
-        reward_suffix = f" <b>(+{reward_amount} Shards)</b>"
+        reward_suffix = f" <b>({guess_label}: +{reward_amount} Shards)</b>"
     else:
         reward_suffix = " <i>(Daily reward cap reached)</i>"
 

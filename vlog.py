@@ -38,7 +38,9 @@ _TYPE_LABELS = {
     "weekly_claim":   "📅 WEEKLY CLAIM — SHARDS EARNED",
     "bowling_win":    "🎳 BOWLING — SHARDS EARNED",
     "basketball_win": "🏀 BASKETBALL — SHARDS EARNED",
-    "promo_shards":   "🎫 PROMO CODE — SHARDS EARNED",
+    "promo_shards":   "🎫 PROMO CODE — REDEEM SHARDS EARNED",
+    "welcome_gift":   "🎁 WELCOME GIFT (/giftforme)",
+    "shard_drop":     "💠 SHARD DROP CLAIMED",
     "market_sell":    "📈 STOCK MARKET — SELL",
     "market_liquidation": "📉 STOCK MARKET — FORCED LIQUIDATION",
     "mines_win":      "💣 MINES — SHARDS EARNED",
@@ -161,6 +163,8 @@ def _format_entry(entry: dict, idx: int) -> str:
         lines.append(f"Card         : {entry.get('card_name', 'Unknown')}")
         lines.append(f"Rarity       : {entry.get('rarity', 'Unknown')}")
         lines.append(f"Price Paid   : -{entry.get('price', 0):,} Shards")
+        if entry.get("redeem_used"):
+            lines.append(f"Paid w/ Redeem: {entry.get('redeem_used', 0):,} of the price")
     elif etype == "store_buy_offline":
         lines.append(f"Card         : {entry.get('card_name', 'Unknown')}")
         lines.append(f"Rarity       : {entry.get('rarity', 'Unknown')}")
@@ -179,7 +183,14 @@ def _format_entry(entry: dict, idx: int) -> str:
         lines.append(f"Shards Earned: +{entry.get('amount', 0):,}")
     elif etype == "promo_shards":
         lines.append(f"Promo Code   : {entry.get('code', 'Unknown')}")
-        lines.append(f"Shards Earned: +{entry.get('amount', 0):,}")
+        lines.append(f"Redeem Shards: +{entry.get('amount', 0):,}")
+    elif etype == "shard_drop":
+        lines.append(f"Shards       : +{entry.get('amount', 0):,}")
+    elif etype == "welcome_gift":
+        lines.append(f"Redeem Shards: +{entry.get('redeem_shards', 0):,}")
+        lines.append(f"First Card   : {entry.get('divine', 'Unknown')} (Divine, bound)")
+        lines.append(f"Elite Card   : {entry.get('elite', 'Unknown')}")
+        lines.append(f"Banner       : {entry.get('banner') or 'None'}")
     elif etype == "market_sell":
         lines.append(f"Symbol       : {entry.get('symbol', 'Unknown')}")
         lines.append(f"Shares Sold  : {entry.get('shares', 0)}")
@@ -195,6 +206,8 @@ def _format_entry(entry: dict, idx: int) -> str:
         lines.append(f"Reason       : Nightly forced liquidation")
     elif etype == "mines_win":
         lines.append(f"Bet          : {entry.get('bet', 0):,} Shards")
+        if entry.get("redeem_bet"):
+            lines.append(f"Redeem Bet   : {entry.get('redeem_bet', 0):,} (win returns as Redeem Shards in the same share)")
         lines.append(f"Mines        : {entry.get('mines', 0)}")
         lines.append(f"Gems Found   : {entry.get('gems_found', 0)}")
         lines.append(f"Multiplier   : {entry.get('multiplier', 0)}x")

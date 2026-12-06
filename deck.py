@@ -34,7 +34,8 @@ import config
 from config import (
     bot, main_router, DECK_PER_PAGE, RARITY_ORDER, BACKEND_PUBLIC_URL,
     format_rarity, ensure_user, load_db, save_db, is_ghost_banned, is_shadow_banned,
-    ADMIN_IDS, format_duration_seconds, halloween_flex_line, is_halloween_card, is_diwali_edition_card
+    ADMIN_IDS, format_duration_seconds, halloween_flex_line, is_halloween_card, is_diwali_edition_card,
+    get_bonus, is_first_card_bound, FIRST_CARD_MSG
 )
 from handlers import smart_reply, smart_reply_photo, _check_action_cooldown
 from vlog import log_action
@@ -559,6 +560,8 @@ async def get_deck_state(user_id: str):
             "name": str(user_data.get("name", "User")),
             "balance": balance_val,
             "special_card": user_data.get("special_card"),
+            "first_card": user_data.get("first_card"),
+            "redeem_balance": get_bonus(user_data),
             "cards": enriched_cards,
             "error": False
         }
@@ -596,6 +599,8 @@ async def api_burn_card(req: BurnRequest):
 
         if req.card_id in user_data.get("star_purchases", []):
             raise HTTPException(status_code=400, detail="Star cards cannot be burned.")
+        if is_first_card_bound(user_data, req.card_id):
+            raise HTTPException(status_code=400, detail="Your First Card is bound to you and can't be burned.")
 
         card_data = user_cards[req.card_id]
         rarity_normalized = format_rarity(card_data.get("rarity", "Common"))
@@ -1191,6 +1196,8 @@ async def send_deck_page(message, db: dict, user_id: str, page=0, edit=False, mu
         card_amt = cdata.get("amount", 1)
         if cid in user_data.get("star_purchases", []):
             card_name += " (🌟)"
+        if str(cid) == str(user_data.get("first_card")):
+            card_name += " (🥇)"
         
         if cid == special_card_id:
             text += f"✨ <b><i><code>{card_name}</code></i> - [{disp_rarity}]  ×{card_amt} </b>\n"
@@ -1688,6 +1695,9 @@ async def burn_cmd(message: Message, command: CommandObject):
     if matched_cid in db["users"][user_id].get("star_purchases", []):
         await smart_reply(message, "🌟 <b>Star cards cannot be burned.</b>", parse_mode=ParseMode.HTML)
         return
+    if is_first_card_bound(db["users"][user_id], matched_cid):
+        await smart_reply(message, FIRST_CARD_MSG, parse_mode=ParseMode.HTML)
+        return
 
     global_data       = db["global_cards"].get(matched_cid, {})
     rarity_normalized = format_rarity(matched_data.get("rarity", "Common"))
@@ -1739,6 +1749,9 @@ async def confirm_burn_cb(cq: CallbackQuery):
 
     if card_id in user_data.get("star_purchases", []):
         await cq.answer("🌟 Star cards cannot be burned.", show_alert=True)
+        return
+    if is_first_card_bound(user_data, card_id):
+        await cq.answer("🔒 Your First Card can't be burned.", show_alert=True)
         return
 
     my_cards = user_data["cards"]
