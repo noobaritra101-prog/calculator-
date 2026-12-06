@@ -314,7 +314,7 @@ async def _adexium_schedule_delete(user, chat_id: int, message_id: int) -> None:
 async def send_adexium_ad(user) -> str:
     """Request one Adexium ad for `user` and DM it to them. Never raises.
 
-    Returns a short status code so callers (e.g. /earn) can tell the user
+    Returns a short status code so callers can tell the user
     what happened. Every non-"sent" outcome is also logged with a [adexium]
     prefix:
         sent       - ad delivered
@@ -383,55 +383,6 @@ async def send_adexium_ad(user) -> str:
     except Exception as e:
         print(f"[adexium] failed for {uid}: {e!r}")
         return "error"
-
-
-# ==========================================
-# /earn - WATCH AN AD (bot DM only)
-# ==========================================
-_EARN_MESSAGES = {
-    "no_ad":      "📭 <b>No ads available right now.</b>\nThere's no ad for you at the moment — please try again a bit later.",
-    "bad_ad":     "⚠️ <b>The ad couldn't be loaded.</b>\nThe ad provider sent an incomplete ad. Please try again shortly.",
-    "disabled":   "🚫 <b>Ads are currently turned off.</b>\nCheck back later!",
-    "timeout":    "⏱️ <b>The ad server took too long to respond.</b>\nPlease try again in a moment.",
-    "net_error":  "🌐 <b>Couldn't reach the ad server.</b>\nPlease try again in a moment.",
-    "tg_blocked": "⚠️ <b>I couldn't send you the ad.</b>\nMake sure you haven't blocked the bot, then try again.",
-    "tg_error":   "⚠️ <b>The ad couldn't be displayed.</b>\nPlease try again shortly.",
-    "error":      "⚠️ <b>Something went wrong while fetching an ad.</b>\nPlease try again later.",
-}
-
-
-@main_router.message(Command("earn"))
-async def earn_cmd(message: Message):
-    uid_int = message.from_user.id
-    if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
-
-    # Ads are only ever delivered in the bot's DM.
-    if message.chat.type != ChatType.PRIVATE:
-        bot_info = await bot.me()
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Open DM", url=f"https://t.me/{bot_info.username}")]
-        ])
-        await message.reply("🔒 This command can only be used in the bot's DM.", parse_mode=ParseMode.HTML, reply_markup=kb)
-        return
-
-    if _check_action_cooldown(f"earn_{uid_int}"):
-        await message.reply("⏳ Please wait a few seconds before requesting another ad.", parse_mode=ParseMode.HTML)
-        return
-
-    status = await send_adexium_ad(message.from_user)
-    if status == "sent":
-        return  # the ad itself is the reply
-
-    if status.startswith("http_"):
-        text = (f"⚠️ <b>The ad server returned an error</b> (<code>{status[5:]}</code>).\n"
-                "Please try again later.")
-    else:
-        text = _EARN_MESSAGES.get(status, _EARN_MESSAGES["error"])
-
-    try:
-        await message.reply(text, parse_mode=ParseMode.HTML)
-    except (TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest):
-        pass
 
 
 # ==========================================
@@ -2725,8 +2676,9 @@ HELP_CATEGORIES = [
     ("cards",    "Cards"),
     ("economy",  "Economy"),
     ("games",    "Games"),
-    ("activity", "Activity"),
-    ("other",    "Other"),
+    ("rewards",  "Rewards"),
+    ("ranks",    "Leaderboards"),
+    ("other",    "Profile & More"),
 ]
 
 
@@ -2734,81 +2686,90 @@ def _help_page_text(page: str) -> str:
     """Text for one /help page. Built on each call so the /sgive numbers always match the real limits."""
     if page == "cards":
         return (
-            "<b>COMMANDS - CARDS</b>\n\n"
-            "/deck - View your card deck\n"
-            "/flex [name] - Showcase one of your cards\n"
-            "/special [name] - Set your featured card\n"
-            "/sortcards - Change how your deck is sorted\n"
-            "/cardlists - Browse every card by anime\n"
-            "/search [name] - Find a card by name\n"
-            "/data [name] - View a card's details (DM only)\n"
-            "/seize [name] - Grab a dropped card\n"
-            "/gift [name] - Gift a card (reply to a user)\n"
-            "/trade [yours] | [theirs] - Card-for-card trade (reply to a user)\n"
-            "/burn [name] - Burn a card for shards\n"
-            "/mybanners - Browse and set your profile banner"
+            "<b>「 COMMANDS - CARDS 」</b>\n\n"
+            "<b>⤷ /deck - View your card deck</b>\n"
+            "<b>⤷ /flex [name] - Showcase one of your cards</b>\n"
+            "<b>⤷ /special [name] - Set your featured card</b>\n"
+            "<b>⤷ /sortcards - Change how your deck is sorted</b>\n"
+            "<b>⤷ /cardlists - Browse every card by anime</b>\n"
+            "<b>⤷ /search [name] - Find a card by name</b>\n"
+            "<b>⤷ /data [name] - View a card's details (DM only)</b>\n"
+            "<b>⤷ /seize [name] - Grab a dropped card</b>\n"
+            "<b>⤷ /gift [name] - Gift a card (reply to a user)</b>\n"
+            "<b>⤷ /trade [yours] | [theirs] - Card-for-card trade (reply to a user)</b>\n"
+            "<b>⤷ /burn [name] - Burn a card for shards</b>"
         )
     if page == "economy":
         return (
-            "<b>COMMANDS - ECONOMY</b>\n\n"
-            "/shards - Check your shard balance\n"
-            f"/sgive [amount] - Send shards (reply to a user). {SGIVE_MIN_AMOUNT:,} to {SGIVE_MAX_AMOUNT:,} per transfer, "
-            f"{max(1, SGIVE_COOLDOWN_SECS // 60)} min cooldown\n"
-            "/store - Online store: daily Basic and Elite cards, plus a Divine on Sundays\n"
-            "/sell [name] - List a card in the Offline Market (account 48+ hours old)\n"
-            "/viewsells - View your Offline Market listings\n"
-            "/stockmarket - Open the stock market\n\n"
-            "Redeem Shards (from /redeem and /giftforme) can only be spent in the online store and in Mines."
+            "<b>「 COMMANDS - ECONOMY 」</b>\n\n"
+            "<b>⤷ /shards - Check your shard balance</b>\n"
+            f"<b>⤷ /sgive [amount] - Send shards (reply to a user). {SGIVE_MIN_AMOUNT:,} to {SGIVE_MAX_AMOUNT:,} per transfer, "
+            f"{max(1, SGIVE_COOLDOWN_SECS // 60)} min cooldown</b>\n"
+            "<b>⤷ /store - Online store: daily Basic and Elite cards, plus a Divine on Sundays</b>\n"
+            "<b>⤷ /sell [name] - List a card in the Offline Market (account 48+ hours old)</b>\n"
+            "<b>⤷ /viewsells - View your Offline Market listings</b>\n"
+            "<b>⤷ /stockmarket - Open the stock market</b>\n\n"
+            "<b>Note:</b> <i>Redeem Shards (from /redeem and /giftforme) can only be spent in the online store and in Mines.</i>"
         )
     if page == "games":
         return (
-            "<b>COMMANDS - GAMES</b>\n\n"
-            "/mines [bet] - Reveal gems and avoid the mines\n"
-            "/webmine - Mines in the Mini App\n"
-            "/tree [bet] - Climb the tree and dodge the snakes\n"
-            "/gcard - Guess the card (groups only)\n"
-            "/scramble - Put a scrambled card image back together\n"
-            "/webscr - Scramble in the Mini App\n"
-            "/match - Memory match in the Mini App\n"
-            "/versus - Challenge a user to a card battle (reply to them)\n"
-            "/vslive - See live Versus matches\n"
-            "/roll - Bowling, 10 tries\n"
-            "/throw - Basketball, 10 tries\n\n"
-            "Leaderboards: /mines_lbd, /tree_lbd, /gcard_lbd, /scramble_lbd, /match_lbd\n\n"
-            "Shards from /gcard, /scramble, /match and /versus share one daily cap."
+            "<b>「 COMMANDS - GAMES 」</b>\n\n"
+            "<b>⤷ /mines [bet] - Reveal gems and avoid the mines</b>\n"
+            "<b>⤷ /webmine - Mines in the Mini App</b>\n"
+            "<b>⤷ /tree [bet] - Climb the tree and dodge the snakes</b>\n"
+            "<b>⤷ /gcard - Guess the card (groups only)</b>\n"
+            "<b>⤷ /scramble - Put a scrambled card image back together</b>\n"
+            "<b>⤷ /webscr - Scramble in the Mini App</b>\n"
+            "<b>⤷ /match - Memory match in the Mini App</b>\n"
+            "<b>⤷ /versus - Challenge a user to a card battle (reply to them)</b>\n"
+            "<b>⤷ /vslive - See live Versus matches</b>\n"
+            "<b>⤷ /roll - Bowling, 10 tries</b>\n"
+            "<b>⤷ /throw - Basketball, 10 tries</b>\n\n"
+            "<b>Note:</b> <i>Shards from /gcard, /scramble, /match and /versus share one daily cap.</i>"
         )
-    if page == "activity":
+    if page == "rewards":
         return (
-            "<b>COMMANDS - ACTIVITY</b>\n\n"
-            "/daily - Claim your daily shards\n"
-            "/weekly - Claim weekly shards and a card\n"
-            "/earn - Watch an ad for a reward (DM only)\n"
-            "/airdrop - Open the daily airdrop\n"
-            "/referral - Invite friends and earn rewards\n"
-            "/redeem [code] - Redeem a promo code (accounts 25+ days old)\n"
-            "/giftforme - One-time welcome gift for accounts under 10 days old"
+            "<b>「 COMMANDS - REWARDS 」</b>\n\n"
+            "<b>⤷ /daily - Claim your daily shards</b>\n"
+            "<b>⤷ /weekly - Claim weekly shards and a card</b>\n"
+            "<b>⤷ /airdrop - Open the daily airdrop</b>\n"
+            "<b>⤷ /referral - Invite friends and earn rewards</b>\n"
+            "<b>⤷ /redeem [code] - Redeem a promo code (accounts 25+ days old)</b>\n"
+            "<b>⤷ /giftforme - One-time welcome gift for accounts under 10 days old</b>"
+        )
+    if page == "ranks":
+        return (
+            "<b>「 COMMANDS - LEADERBOARDS 」</b>\n\n"
+            "<b>⤷ /leaderboard - Top card collectors</b>\n"
+            "<b>⤷ /leaderboard shards - Top shard holders</b>\n"
+            "<b>⤷ /mines_lbd - Mines leaderboard</b>\n"
+            "<b>⤷ /tree_lbd - Tree leaderboard</b>\n"
+            "<b>⤷ /gcard_lbd - Guess the card leaderboard</b>\n"
+            "<b>⤷ /scramble_lbd - Scramble leaderboard</b>\n"
+            "<b>⤷ /match_lbd - Memory match leaderboard</b>"
         )
     if page == "other":
         return (
-            "<b>COMMANDS - OTHER</b>\n\n"
-            "/profile - View your profile and stats\n"
-            "/leaderboard - Top collectors and top shard holders\n"
-            "/webdeck - Open your deck in the Mini App\n"
-            "/web - Open all Mini Apps\n"
-            "/guide - Open the bot guide\n"
-            "/qry - Reply to a message to submit it as a question\n"
-            "/setspawn - Set how often cards drop in a group (group admins)"
+            "<b>「 COMMANDS - PROFILE &amp; MORE 」</b>\n\n"
+            "<b>⤷ /profile - View your profile and stats</b>\n"
+            "<b>⤷ /mybanners - Browse and set your profile banner</b>\n"
+            "<b>⤷ /webdeck - Open your deck in the Mini App</b>\n"
+            "<b>⤷ /web - Open all Mini Apps</b>\n"
+            "<b>⤷ /guide - Open the bot guide</b>\n"
+            "<b>⤷ /qry - Reply to a message to submit it as a question</b>\n"
+            "<b>⤷ /setspawn - Set how often cards drop in a group (group admins)</b>"
         )
     # main page
     return (
-        "<b>COMMANDS</b>\n\n"
-        "Pick a category below.\n\n"
-        "Cards - view, gift, trade and burn cards\n"
-        "Economy - shards, stores and the stock market\n"
-        "Games - minigames and leaderboards\n"
-        "Activity - daily rewards, referrals and codes\n"
-        "Other - profile, Mini Apps and support\n\n"
-        "Cards drop randomly in chats. Type /seize [name] before others to grab them."
+        "<b>「 COMMANDS 」</b>\n\n"
+        "<b>Pick a category below.</b>\n\n"
+        "<b>⤷ Cards - view, gift, trade and burn cards</b>\n"
+        "<b>⤷ Economy - shards, stores and the stock market</b>\n"
+        "<b>⤷ Games - minigames and challenges</b>\n"
+        "<b>⤷ Rewards - daily rewards, referrals and codes</b>\n"
+        "<b>⤷ Leaderboards - top collectors, shard holders and game ranks</b>\n"
+        "<b>⤷ Profile &amp; More - profile, banners, Mini Apps and support</b>\n\n"
+        "<b>Cards drop randomly in chats. Type /seize [name] before others to grab them.</b>"
     )
 
 
@@ -2817,13 +2778,15 @@ def build_help_text(page: str = "main") -> str:
 
 
 def build_help_keyboard(owner_id, page: str = "main") -> InlineKeyboardMarkup:
+    # Only Close and Back are coloured (danger/red); category buttons stay default.
     close_btn = InlineKeyboardButton(text="Close", callback_data=f"close_msg|{owner_id}", style=ButtonStyle.DANGER)
     if page == "main":
-        btns = [InlineKeyboardButton(text=label, callback_data=f"help|{owner_id}|{key}", style=ButtonStyle.PRIMARY)
+        btns = [InlineKeyboardButton(text=label, callback_data=f"help|{owner_id}|{key}")
                 for key, label in HELP_CATEGORIES]
-        return InlineKeyboardMarkup(inline_keyboard=[btns[0:2], btns[2:4], btns[4:5], [close_btn]])
+        rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+        return InlineKeyboardMarkup(inline_keyboard=rows + [[close_btn]])
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="Back", callback_data=f"help|{owner_id}|main", style=ButtonStyle.PRIMARY),
+        InlineKeyboardButton(text="Back", callback_data=f"help|{owner_id}|main", style=ButtonStyle.DANGER),
         close_btn,
     ]])
 
