@@ -1152,14 +1152,14 @@ def _shard_drop_kb() -> InlineKeyboardMarkup:
 def _shard_drop_caption(state: dict, ended: bool = False) -> str:
     reward, slots, claimed = state["reward"], state["slots"], state["claimed"]
     claimed_lines = "\n".join(
-        f"{i}. {get_mention(uid, name)}" for i, (uid, name) in enumerate(claimed, 1)
+        f"{i}. {get_mention(uid, name)} (+{amt:,})" for i, (uid, name, amt) in enumerate(claimed, 1)
     )
     if ended or len(claimed) >= slots:
         title = "SHARD DROP CLAIMED!" if claimed else "SHARD DROP ENDED"
         text = (
             f"💠 <b>{title}</b>\n\n"
             "━━━━━━━━━━━━━━━━━\n"
-            f"<b>Reward:</b> {reward:,} Shards each\n"
+            f"<b>Reward:</b> {reward:,} Shards (split between {slots} players)\n"
             f"<b>Claimed:</b> {len(claimed)}/{slots} Players\n"
             "━━━━━━━━━━━━━━━━━"
         )
@@ -1194,6 +1194,14 @@ async def _edit_shard_drop(chat_id: int, message_id: int, text: str, kb):
             pass
     except Exception:
         pass
+
+
+async def _log_shard_drop(text: str):
+    """Posts a shard drop event to the DB log group (same place card spawns are logged)."""
+    try:
+        await bot.send_message(chat_id=config.DATABASE_BACKUP_ID, text=text, parse_mode=ParseMode.HTML)
+    except Exception as log_err:
+        print(f"[SHARD DROP LOG] Failed: {log_err}")
 
 
 async def expire_shard_drop(chat_id: str, msg_id: int):
@@ -1242,6 +1250,16 @@ async def _trigger_shard_drop(chat_id: int) -> bool:
     if cid in db["groups"]:
         db["groups"][cid]["shard_drops"] = db["groups"][cid].get("shard_drops", 0) + 1
         save_db()
+
+    group_title = db["groups"].get(cid, {}).get("title", cid)
+    await _log_shard_drop(
+        "<b>「 💠 SHARD DROP SPAWNED 」</b>\n"
+        "━━━━━━━━━━━━━━━━━\n"
+        f"• 💰 <b>Total:</b> {SHARD_DROP_REWARD:,} Shards ({SHARD_DROP_SLOTS} slots)\n"
+        f"• 🏘️ <b>Group:</b> {group_title} (<code>{chat_id}</code>)\n"
+        f"• 🕐 <b>Time:</b> {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC\n"
+        "━━━━━━━━━━━━━━━━━"
+    )
     return True
 
 
@@ -1257,7 +1275,7 @@ async def shard_claim_cb(cq: CallbackQuery):
         return
 
     user_id = str(uid_int)
-    if any(uid == user_id for uid, _ in state["claimed"]):
+    if any(c[0] == user_id for c in state["claimed"]):
         await cq.answer("You already claimed this drop.", show_alert=True)
         return
     if len(state["claimed"]) >= state["slots"]:
@@ -1274,8 +1292,10 @@ async def shard_claim_cb(cq: CallbackQuery):
         return
 
     # Claim. No await between the checks above and this block, so two taps can't take the same slot.
-    reward = state["reward"]
-    state["claimed"].append((user_id, cq.from_user.first_name))
+    # The drop's total is split evenly between the slots; any leftover shards go to the first claimers.
+    base, extra = divmod(state["reward"], state["slots"])
+    reward = base + (1 if len(state["claimed"]) < extra else 0)
+    state["claimed"].append((user_id, cq.from_user.first_name, reward))
     db["users"][user_id]["nexus_shards"] = db["users"][user_id].get("nexus_shards", 0) + reward
     full = len(state["claimed"]) >= state["slots"]
     if full:
@@ -1291,6 +1311,18 @@ async def shard_claim_cb(cq: CallbackQuery):
     await cq.answer(f"You claimed {reward:,} Shards!", show_alert=True)
     await _edit_shard_drop(cq.message.chat.id, cq.message.message_id,
                            _shard_drop_caption(state), None if full else _shard_drop_kb())
+
+    group_title = db["groups"].get(chat_id, {}).get("title", cq.message.chat.title or chat_id)
+    await _log_shard_drop(
+        "<b>「 💠 SHARD DROP CLAIMED 」</b>\n"
+        "━━━━━━━━━━━━━━━━━\n"
+        f"• 👤 <b>User:</b> {get_mention(user_id, cq.from_user.first_name)} (<code>{user_id}</code>)\n"
+        f"• 💰 <b>Received:</b> {reward:,} Shards\n"
+        f"• 🎟️ <b>Slot:</b> {len(state['claimed'])}/{state['slots']}\n"
+        f"• 🏘️ <b>Group:</b> {group_title} (<code>{chat_id}</code>)\n"
+        f"• 🕐 <b>Time:</b> {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC\n"
+        "━━━━━━━━━━━━━━━━━"
+    )
 
 
 async def trigger_drop(chat_id: int):

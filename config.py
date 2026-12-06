@@ -188,7 +188,7 @@ active_drops   = {} # Maps chat_id -> dict {"card_id": str, "time": float, "mess
 # Shard drops: now and then a drop is a pile of shards instead of a card.
 active_shard_drops = {}   # chat_id -> {"message_id", "time", "reward", "slots", "claimed": [(uid, name)]}
 SHARD_DROP_CHANCE        = 0.05    # chance that a drop is a shard drop instead of a card
-SHARD_DROP_REWARD        = 2500    # shards each claimer receives
+SHARD_DROP_REWARD        = 2500    # TOTAL shards in one drop, split evenly between the claimers
 SHARD_DROP_SLOTS         = 3       # how many players can claim one drop
 SHARD_DROP_MIN_MESSAGES  = 30      # messages a user must have sent in that group to claim
 SHARD_DROP_EXPIRE_SECS   = 600     # unclaimed drops disappear after 10 minutes
