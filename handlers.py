@@ -2708,8 +2708,7 @@ def _help_page_text(page: str) -> str:
             "<b>⤷ /store</b> - Online store: daily Basic and Elite cards, plus a Divine on Sundays\n"
             "<b>⤷ /sell [name]</b> - List a card in the Offline Market (account 48+ hours old)\n"
             "<b>⤷ /viewsells</b> - View your Offline Market listings\n"
-            "<b>⤷ /stockmarket</b> - Open the stock market\n\n"
-            "<b>Note:</b> <i>Redeem Shards (from /redeem and /giftforme) can only be spent in the online store and in Mines.</i>"
+            "<b>⤷ /stockmarket</b> - Open the stock market"
         )
     if page == "games":
         return (
@@ -3011,7 +3010,7 @@ async def shards_cmd(message: Message):
         f"<b>「 💠 NEXUS SHARDS ぁ 」</b>\n"
         f"━━━━━━━━━━━━━━━━━\n"
         f"<b>Your Current Shards ⦂ {shards} </b>💠 "
-        + (f"\n<b>Redeem Shards ⦂ {redeem} </b>💠 <i>(Store &amp; Mines only)</i>" if redeem else ""),
+        + (f"\n<b>Redeem Shards ⦂ {redeem} </b>💠" if redeem else ""),
         reply_markup=kb,
         parse_mode=ParseMode.HTML
     )
@@ -3423,7 +3422,7 @@ async def giftforme_cmd(message: Message):
     lines = [
         "<b>「 🎁 WELCOME GIFT 」</b>",
         "━━━━━━━━━━━━━━━━━",
-        f" • 💠 <b>Redeem Shards:</b> +{WELCOME_GIFT_SHARDS:,}\n   <i>Store &amp; Mines only. Can't be transferred.</i>",
+        f" • 💠 <b>Redeem Shards:</b> +{WELCOME_GIFT_SHARDS:,}",
         f" • ❄️ <b>{_html.escape(d_data['name'])}</b> (Divine) — <b>Your First Card</b>\n   <i>Bound to you: can't be sold, traded, gifted or burned.</i>",
         f" • ⚓ <b>{_html.escape(e_data['name'])}</b> (Elite)",
     ]
@@ -3644,7 +3643,7 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
         f"📦 <b>Acquired Rewards:</b>"
     ]
     if shards_awarded > 0:
-        msg_lines.append(f" • 💠 <b>Redeem Shards:</b> +{shards_awarded}\n   <i>Spend in the Store &amp; Mines only. Can't be transferred.</i>")
+        msg_lines.append(f" • 💠 <b>Redeem Shards:</b> +{shards_awarded}")
     for cdata, qty in cards_awarded:
         disp_rarity = format_rarity(cdata["rarity"])
         msg_lines.append(f" • 🎴 <b>{cdata['name']}</b> ({disp_rarity}) x{qty}")
