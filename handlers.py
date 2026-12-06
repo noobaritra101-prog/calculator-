@@ -2511,10 +2511,10 @@ def _build_leaderboard(db: dict, viewer_id: str, mode: str):
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="🎴 Cards",  callback_data=f"lb_view|{viewer_id}|cards",
-                                 style=ButtonStyle.SUCCESS if mode == "cards" else ButtonStyle.PRIMARY),
-            InlineKeyboardButton(text="💠 Shards", callback_data=f"lb_view|{viewer_id}|shards",
-                                 style=ButtonStyle.SUCCESS if mode == "shards" else ButtonStyle.PRIMARY),
+            InlineKeyboardButton(text="Cards",  callback_data=f"lb_view|{viewer_id}|cards",
+                                 style=ButtonStyle.PRIMARY if mode == "cards" else None),
+            InlineKeyboardButton(text="Shards", callback_data=f"lb_view|{viewer_id}|shards",
+                                 style=ButtonStyle.PRIMARY if mode == "shards" else None),
         ],
         [InlineKeyboardButton(text=f"❖ Your Rank - {rank_text}", callback_data="noop")],
         [InlineKeyboardButton(text="Close", callback_data=f"close_msg|{viewer_id}", style=ButtonStyle.DANGER)],
@@ -2687,88 +2687,88 @@ def _help_page_text(page: str) -> str:
     if page == "cards":
         return (
             "<b>「 COMMANDS - CARDS 」</b>\n\n"
-            "<b>⤷ /deck - View your card deck</b>\n"
-            "<b>⤷ /flex [name] - Showcase one of your cards</b>\n"
-            "<b>⤷ /special [name] - Set your featured card</b>\n"
-            "<b>⤷ /sortcards - Change how your deck is sorted</b>\n"
-            "<b>⤷ /cardlists - Browse every card by anime</b>\n"
-            "<b>⤷ /search [name] - Find a card by name</b>\n"
-            "<b>⤷ /data [name] - View a card's details (DM only)</b>\n"
-            "<b>⤷ /seize [name] - Grab a dropped card</b>\n"
-            "<b>⤷ /gift [name] - Gift a card (reply to a user)</b>\n"
-            "<b>⤷ /trade [yours] | [theirs] - Card-for-card trade (reply to a user)</b>\n"
-            "<b>⤷ /burn [name] - Burn a card for shards</b>"
+            "<b>⤷ /deck</b> - View your card deck\n"
+            "<b>⤷ /flex [name]</b> - Showcase one of your cards\n"
+            "<b>⤷ /special [name]</b> - Set your featured card\n"
+            "<b>⤷ /sortcards</b> - Change how your deck is sorted\n"
+            "<b>⤷ /cardlists</b> - Browse every card by anime\n"
+            "<b>⤷ /search [name]</b> - Find a card by name\n"
+            "<b>⤷ /data [name]</b> - View a card's details (DM only)\n"
+            "<b>⤷ /seize [name]</b> - Grab a dropped card\n"
+            "<b>⤷ /gift [name]</b> - Gift a card (reply to a user)\n"
+            "<b>⤷ /trade [yours] | [theirs]</b> - Card-for-card trade (reply to a user)\n"
+            "<b>⤷ /burn [name]</b> - Burn a card for shards"
         )
     if page == "economy":
         return (
             "<b>「 COMMANDS - ECONOMY 」</b>\n\n"
-            "<b>⤷ /shards - Check your shard balance</b>\n"
-            f"<b>⤷ /sgive [amount] - Send shards (reply to a user). {SGIVE_MIN_AMOUNT:,} to {SGIVE_MAX_AMOUNT:,} per transfer, "
-            f"{max(1, SGIVE_COOLDOWN_SECS // 60)} min cooldown</b>\n"
-            "<b>⤷ /store - Online store: daily Basic and Elite cards, plus a Divine on Sundays</b>\n"
-            "<b>⤷ /sell [name] - List a card in the Offline Market (account 48+ hours old)</b>\n"
-            "<b>⤷ /viewsells - View your Offline Market listings</b>\n"
-            "<b>⤷ /stockmarket - Open the stock market</b>\n\n"
+            "<b>⤷ /shards</b> - Check your shard balance\n"
+            f"<b>⤷ /sgive [amount]</b> - Send shards (reply to a user). {SGIVE_MIN_AMOUNT:,} to {SGIVE_MAX_AMOUNT:,} per transfer, "
+            f"{max(1, SGIVE_COOLDOWN_SECS // 60)} min cooldown\n"
+            "<b>⤷ /store</b> - Online store: daily Basic and Elite cards, plus a Divine on Sundays\n"
+            "<b>⤷ /sell [name]</b> - List a card in the Offline Market (account 48+ hours old)\n"
+            "<b>⤷ /viewsells</b> - View your Offline Market listings\n"
+            "<b>⤷ /stockmarket</b> - Open the stock market\n\n"
             "<b>Note:</b> <i>Redeem Shards (from /redeem and /giftforme) can only be spent in the online store and in Mines.</i>"
         )
     if page == "games":
         return (
             "<b>「 COMMANDS - GAMES 」</b>\n\n"
-            "<b>⤷ /mines [bet] - Reveal gems and avoid the mines</b>\n"
-            "<b>⤷ /webmine - Mines in the Mini App</b>\n"
-            "<b>⤷ /tree [bet] - Climb the tree and dodge the snakes</b>\n"
-            "<b>⤷ /gcard - Guess the card (groups only)</b>\n"
-            "<b>⤷ /scramble - Put a scrambled card image back together</b>\n"
-            "<b>⤷ /webscr - Scramble in the Mini App</b>\n"
-            "<b>⤷ /match - Memory match in the Mini App</b>\n"
-            "<b>⤷ /versus - Challenge a user to a card battle (reply to them)</b>\n"
-            "<b>⤷ /vslive - See live Versus matches</b>\n"
-            "<b>⤷ /roll - Bowling, 10 tries</b>\n"
-            "<b>⤷ /throw - Basketball, 10 tries</b>\n\n"
+            "<b>⤷ /mines [bet]</b> - Reveal gems and avoid the mines\n"
+            "<b>⤷ /webmine</b> - Mines in the Mini App\n"
+            "<b>⤷ /tree [bet]</b> - Climb the tree and dodge the snakes\n"
+            "<b>⤷ /gcard</b> - Guess the card (groups only)\n"
+            "<b>⤷ /scramble</b> - Put a scrambled card image back together\n"
+            "<b>⤷ /webscr</b> - Scramble in the Mini App\n"
+            "<b>⤷ /match</b> - Memory match in the Mini App\n"
+            "<b>⤷ /versus</b> - Challenge a user to a card battle (reply to them)\n"
+            "<b>⤷ /vslive</b> - See live Versus matches\n"
+            "<b>⤷ /roll</b> - Bowling, 10 tries\n"
+            "<b>⤷ /throw</b> - Basketball, 10 tries\n\n"
             "<b>Note:</b> <i>Shards from /gcard, /scramble, /match and /versus share one daily cap.</i>"
         )
     if page == "rewards":
         return (
             "<b>「 COMMANDS - REWARDS 」</b>\n\n"
-            "<b>⤷ /daily - Claim your daily shards</b>\n"
-            "<b>⤷ /weekly - Claim weekly shards and a card</b>\n"
-            "<b>⤷ /airdrop - Open the daily airdrop</b>\n"
-            "<b>⤷ /referral - Invite friends and earn rewards</b>\n"
-            "<b>⤷ /redeem [code] - Redeem a promo code (accounts 25+ days old)</b>\n"
-            "<b>⤷ /giftforme - One-time welcome gift for accounts under 10 days old</b>"
+            "<b>⤷ /daily</b> - Claim your daily shards\n"
+            "<b>⤷ /weekly</b> - Claim weekly shards and a card\n"
+            "<b>⤷ /airdrop</b> - Open the daily airdrop\n"
+            "<b>⤷ /referral</b> - Invite friends and earn rewards\n"
+            "<b>⤷ /redeem [code]</b> - Redeem a promo code (accounts 25+ days old)\n"
+            "<b>⤷ /giftforme</b> - One-time welcome gift for accounts under 10 days old"
         )
     if page == "ranks":
         return (
             "<b>「 COMMANDS - LEADERBOARDS 」</b>\n\n"
-            "<b>⤷ /leaderboard - Top card collectors</b>\n"
-            "<b>⤷ /leaderboard shards - Top shard holders</b>\n"
-            "<b>⤷ /mines_lbd - Mines leaderboard</b>\n"
-            "<b>⤷ /tree_lbd - Tree leaderboard</b>\n"
-            "<b>⤷ /gcard_lbd - Guess the card leaderboard</b>\n"
-            "<b>⤷ /scramble_lbd - Scramble leaderboard</b>\n"
-            "<b>⤷ /match_lbd - Memory match leaderboard</b>"
+            "<b>⤷ /leaderboard</b> - Top card collectors\n"
+            "<b>⤷ /leaderboard shards</b> - Top shard holders\n"
+            "<b>⤷ /mines_lbd</b> - Mines leaderboard\n"
+            "<b>⤷ /tree_lbd</b> - Tree leaderboard\n"
+            "<b>⤷ /gcard_lbd</b> - Guess the card leaderboard\n"
+            "<b>⤷ /scramble_lbd</b> - Scramble leaderboard\n"
+            "<b>⤷ /match_lbd</b> - Memory match leaderboard"
         )
     if page == "other":
         return (
             "<b>「 COMMANDS - PROFILE &amp; MORE 」</b>\n\n"
-            "<b>⤷ /profile - View your profile and stats</b>\n"
-            "<b>⤷ /mybanners - Browse and set your profile banner</b>\n"
-            "<b>⤷ /webdeck - Open your deck in the Mini App</b>\n"
-            "<b>⤷ /web - Open all Mini Apps</b>\n"
-            "<b>⤷ /guide - Open the bot guide</b>\n"
-            "<b>⤷ /qry - Reply to a message to submit it as a question</b>\n"
-            "<b>⤷ /setspawn - Set how often cards drop in a group (group admins)</b>"
+            "<b>⤷ /profile</b> - View your profile and stats\n"
+            "<b>⤷ /mybanners</b> - Browse and set your profile banner\n"
+            "<b>⤷ /webdeck</b> - Open your deck in the Mini App\n"
+            "<b>⤷ /web</b> - Open all Mini Apps\n"
+            "<b>⤷ /guide</b> - Open the bot guide\n"
+            "<b>⤷ /qry</b> - Reply to a message to submit it as a question\n"
+            "<b>⤷ /setspawn</b> - Set how often cards drop in a group (group admins)"
         )
     # main page
     return (
         "<b>「 COMMANDS 」</b>\n\n"
         "<b>Pick a category below.</b>\n\n"
-        "<b>⤷ Cards - view, gift, trade and burn cards</b>\n"
-        "<b>⤷ Economy - shards, stores and the stock market</b>\n"
-        "<b>⤷ Games - minigames and challenges</b>\n"
-        "<b>⤷ Rewards - daily rewards, referrals and codes</b>\n"
-        "<b>⤷ Leaderboards - top collectors, shard holders and game ranks</b>\n"
-        "<b>⤷ Profile &amp; More - profile, banners, Mini Apps and support</b>\n\n"
+        "<b>⤷ Cards</b> - view, gift, trade and burn cards\n"
+        "<b>⤷ Economy</b> - shards, stores and the stock market\n"
+        "<b>⤷ Games</b> - minigames and challenges\n"
+        "<b>⤷ Rewards</b> - daily rewards, referrals and codes\n"
+        "<b>⤷ Leaderboards</b> - top collectors, shard holders and game ranks\n"
+        "<b>⤷ Profile &amp; More</b> - profile, banners, Mini Apps and support\n\n"
         "<b>Cards drop randomly in chats. Type /seize [name] before others to grab them.</b>"
     )
 
