@@ -1170,6 +1170,44 @@ async def expire_shard_drop(chat_id: str, msg_id: int):
         await _edit_shard_drop(int(chat_id), msg_id, _shard_drop_caption(state, ended=True), None)
 
 
+_SHARD_PIC_RATIO = (16, 9)   # canvas the drop image is fitted into so Telegram never crops it
+
+def _fit_shard_pic(raw: bytes) -> bytes:
+    """Fits the whole image onto a 16:9 canvas (blurred copy as background) so nothing gets cropped."""
+    import io
+    from PIL import Image, ImageFilter
+    img = Image.open(io.BytesIO(raw)).convert("RGB")
+    w, h = img.size
+    cw, ch = 1280, 720
+    if abs((w / h) - (cw / ch)) < 0.03:                   # already ~16:9
+        out = img.resize((cw, ch))
+    else:
+        bg = img.resize((cw, ch)).filter(ImageFilter.GaussianBlur(30))
+        scale = min(cw / w, ch / h)
+        fg = img.resize((max(1, int(w * scale)), max(1, int(h * scale))))
+        bg.paste(fg, ((cw - fg.width) // 2, (ch - fg.height) // 2))
+        out = bg
+    buf = io.BytesIO()
+    out.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+async def _shard_pic_input(pic: str):
+    """file_id -> used as is. URL -> downloaded and fitted to 16:9 (falls back to the URL if that fails)."""
+    if not str(pic).startswith("http"):
+        return pic
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.get(pic) as r:
+                r.raise_for_status()
+                raw = await r.read()
+        fitted = await asyncio.to_thread(_fit_shard_pic, raw)
+        return BufferedInputFile(fitted, filename="shard_drop.jpg")
+    except Exception as e:
+        print(f"[SHARD DROP] Could not fit image ({e}); sending original")
+        return pic
+
+
 async def _trigger_shard_drop(chat_id: int) -> bool:
     """Posts a shard drop. Returns False if it could not be posted (the caller then drops a card)."""
     cid = str(chat_id)
@@ -1183,7 +1221,7 @@ async def _trigger_shard_drop(chat_id: int) -> bool:
     pic     = db.get("settings", {}).get("shard_drop_pic") or _shard_drop_photo["id"] or SHARD_DROP_IMAGE_URL
 
     try:
-        msg = await bot.send_photo(chat_id=chat_id, photo=pic, caption=caption,
+        msg = await bot.send_photo(chat_id=chat_id, photo=await _shard_pic_input(pic), caption=caption,
                                    reply_markup=kb, parse_mode=ParseMode.HTML)
         if msg.photo:
             _shard_drop_photo["id"] = msg.photo[-1].file_id
@@ -3423,7 +3461,7 @@ async def giftforme_cmd(message: Message):
         "<b>「 🎁 WELCOME GIFT 」</b>",
         "━━━━━━━━━━━━━━━━━",
         f" • 💠 <b>Redeem Shards:</b> +{WELCOME_GIFT_SHARDS:,}",
-        f" • ❄️ <b>{_html.escape(d_data['name'])}</b> (Divine) — <b>Your First Card</b>\n   <i>Bound to you: can't be sold, traded, gifted or burned.</i>",
+        f" • ❄️ <b>{_html.escape(d_data['name'])}</b> (Divine) — <b>Your First Card</b>",
         f" • ⚓ <b>{_html.escape(e_data['name'])}</b> (Elite)",
     ]
     if banner_name:
