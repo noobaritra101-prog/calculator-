@@ -6,6 +6,7 @@ import asyncio
 import difflib
 import io
 import re
+import unicodedata
 from collections import deque
 from datetime import datetime, timezone
 from html import escape as _html_esc
@@ -53,6 +54,25 @@ _gcard_inflight: set = set()              # card_ids being prepared right now
 _gcard_recent: deque = deque(maxlen=GCARD_RECENT_MAX)
 _gcard_refilling = False
 _gcard_bg: set = set()                    # keeps background tasks alive
+
+
+def _clean_card_name(name: str) -> str:
+    """Name used for guessing/display: no emojis/symbols like (🪔) (🎃), no version tags like V1 / v2."""
+    original = str(name or "")
+    s = unicodedata.normalize("NFC", original)
+    # drop emojis / symbols (and the invisible joiners that glue them together)
+    s = "".join(
+        ch for ch in s
+        if ch not in ("\ufe0f", "\ufe0e", "\u200d")
+        and not unicodedata.category(ch).startswith(("S", "C"))
+    )
+    # drop version tags: V1, v2, (V3), [v10]
+    s = re.sub(r'[\(\[]\s*v\s*\d+\s*[\)\]]', ' ', s, flags=re.IGNORECASE)
+    s = re.sub(r'\bv\s*\d+\b', ' ', s, flags=re.IGNORECASE)
+    # drop brackets left empty after the removals above
+    s = re.sub(r'[\(\[]\s*[\)\]]', ' ', s)
+    s = re.sub(r'\s+', ' ', s).strip(" -–—:|")
+    return s or original.strip()
 
 
 def _gcard_valid_ids(db: dict) -> list:
@@ -237,7 +257,7 @@ async def _expire_gcard(cid_str: str, msg_id: int, chat_id: int):
 
         db = load_db()
         card_data = db.get("global_cards", {}).get(card_id, {})
-        name = card_data.get("name", "?")
+        name = _clean_card_name(card_data.get("name", "?"))
 
         gstats = db.setdefault("gcard_stats", {})
         gstats["timeouts"] = gstats.get("timeouts", 0) + 1
@@ -399,7 +419,7 @@ async def gcard_plain_guess_listener(message: Message):
     if not card_data:
         return
 
-    target_name = card_data["name"].lower().strip()
+    target_name = _clean_card_name(card_data["name"]).lower().strip()
     query = message.text.lower().strip()
 
     # Split targets into distinct alphanumeric parts to handle component guesses
@@ -478,7 +498,7 @@ async def gcard_plain_guess_listener(message: Message):
 
     winner_text = (
         f"🎊 {get_mention(user_id, name)} guessed it in <b>{time_taken}s</b>!{reward_suffix}\n\n"
-        f"It was <b>{card_data['name']} From {card_data['anime']}.</b>"
+        f"It was <b>{_clean_card_name(card_data['name'])} From {card_data['anime']}.</b>"
     )
 
     # Send the win notification as a clean, brand-new text message with a View button
