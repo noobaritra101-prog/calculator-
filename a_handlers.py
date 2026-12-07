@@ -29,10 +29,10 @@ from config import (
     is_ghost_banned, is_shadow_banned, ensure_user,
     parse_gban_duration_token, format_duration_seconds,
     log_gban_to_public, log_gunban_to_public, # 👈 Added
-    QUERY_GROUP_ID, active_drops, get_bonus
+    QUERY_GROUP_ID, active_drops, get_bonus, active_shard_drops
 )
 
-from handlers import _seed_builtin_promos
+from handlers import _seed_builtin_promos, _trigger_shard_drop
 
 # deck.py owns the ad-reward system and its shared error logger — reuse the
 # same objects here rather than duplicating them, so /dlog and /bug read the
@@ -1651,6 +1651,7 @@ def build_admin_help_text(page: str = "main") -> str:
             "/stockstats - Stock market statistics\n"
             "/fad on|off - For 24 hours, airdrop daily cards roll Divine\n"
             "/resetads - Reset today's ad progress for everyone\n"
+            "/dropshards [chat id / @username] - Force a shard drop in a group\n"
             "/fcrash [symbol] - Force a stock crash (owner only)\n"
             "/fopen market - Force the stock market open (owner only)"
         )
@@ -2799,6 +2800,61 @@ async def browse_filtered_cards(cq: CallbackQuery):
     except Exception:
         pass
     await cq.answer()
+
+# ==========================================
+# /dropshards <chat id | @username> - FORCE A SHARD DROP (ADMIN ONLY)
+# ==========================================
+@main_router.message(Command("dropshards"))
+async def dropshards_cmd(message: Message, command: CommandObject):
+    if message.from_user.id not in ADMIN_IDS: return
+    arg = (command.args or "").strip()
+    if not arg:
+        await message.reply(
+            "⚠️ <b>Usage:</b> <code>/dropshards &lt;chat id | @username&gt;</code>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    token = arg.split()[0].strip()
+    for prefix in ("https://t.me/", "http://t.me/", "t.me/"):
+        if token.lower().startswith(prefix):
+            token = token[len(prefix):].strip("/")
+            break
+    if token.lstrip("-").isdigit():
+        chat_ref = int(token)
+    else:
+        chat_ref = token if token.startswith("@") else f"@{token}"
+
+    try:
+        chat = await bot.get_chat(chat_ref)
+    except Exception:
+        await message.reply(
+            "❌ Chat not found. Check the id/username and make sure the bot is in that group.",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await message.reply("⚠️ That is not a group chat.", parse_mode=ParseMode.HTML)
+        return
+
+    title = _html_esc(chat.title or str(chat.id))
+
+    if str(chat.id) in active_shard_drops:
+        await message.reply(f"⚠️ <b>{title}</b> already has a shard drop running.", parse_mode=ParseMode.HTML)
+        return
+
+    ok = await _trigger_shard_drop(chat.id)
+    if not ok:
+        await message.reply(f"❌ Could not post a shard drop in <b>{title}</b>.", parse_mode=ParseMode.HTML)
+        return
+
+    log_admin_action(message.from_user.id, message.from_user.first_name, "DROP SHARDS", f"{chat.title} ({chat.id})")
+    await message.reply(
+        f"💠 Shard drop posted in <b>{title}</b> (<code>{chat.id}</code>).",
+        parse_mode=ParseMode.HTML
+    )
+
 
 # ==========================================
 # /lock_drop AND /unlock_drop CONTROLS

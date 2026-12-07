@@ -1170,18 +1170,24 @@ async def expire_shard_drop(chat_id: str, msg_id: int):
         await _edit_shard_drop(int(chat_id), msg_id, _shard_drop_caption(state, ended=True), None)
 
 
-_SHARD_PIC_RATIO = (16, 9)   # canvas the drop image is fitted into so Telegram never crops it
-
 def _fit_shard_pic(raw: bytes) -> bytes:
-    """Fits the whole image onto a 16:9 canvas (blurred copy as background) so nothing gets cropped."""
+    """Re-frames the drop image so Telegram's chat bubble never crops it.
+    Landscape up to ~16:9 is kept as is, portrait goes onto a square canvas and very wide
+    images onto a 16:9 canvas. The whole picture stays visible (blurred copy fills the gaps)."""
     import io
     from PIL import Image, ImageFilter
     img = Image.open(io.BytesIO(raw)).convert("RGB")
     w, h = img.size
-    cw, ch = 1280, 720
-    if abs((w / h) - (cw / ch)) < 0.03:                   # already ~16:9
-        out = img.resize((cw, ch))
+    r = w / h
+    MAXS = 1280
+    if 1.0 <= r <= 1.8:
+        k = min(1.0, MAXS / max(w, h))
+        out = img.resize((max(1, int(w * k)), max(1, int(h * k)))) if k < 1 else img
     else:
+        if r < 1.0:
+            cw, ch = MAXS, MAXS               # portrait -> square
+        else:
+            cw, ch = MAXS, 720                # extra wide -> 16:9
         bg = img.resize((cw, ch)).filter(ImageFilter.GaussianBlur(30))
         scale = min(cw / w, ch / h)
         fg = img.resize((max(1, int(w * scale)), max(1, int(h * scale))))
