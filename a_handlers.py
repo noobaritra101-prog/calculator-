@@ -741,7 +741,7 @@ async def clean_groups_cmd(message: Message):
 async def update_pictures(message: Message, command: CommandObject):
     if message.from_user.id not in ADMIN_IDS: return
     
-    valid_modes = ["st", "hp", "lb", "sm", "store", "onst", "offst"]
+    valid_modes = ["st", "hp", "lb", "sm", "store", "onst", "offst", "sd"]
     if not command.args or command.args.lower() not in valid_modes:
         await message.reply(
             "⚠️ <b>Usage:</b> Reply to a photo with <code>/up &lt;mode&gt;</code>\n\n"
@@ -752,7 +752,8 @@ async def update_pictures(message: Message, command: CommandObject):
             "• <code>sm</code>: Stock Market Pic\n"
             "• <code>store</code>: Main Store Pic\n"
             "• <code>onst</code>: Online Store Pic\n"
-            "• <code>offst</code>: Offline Store Pic", 
+            "• <code>offst</code>: Offline Store Pic\n"
+            "• <code>sd</code>: Shard Drop Pic", 
             parse_mode=ParseMode.HTML
         )
         return
@@ -772,7 +773,8 @@ async def update_pictures(message: Message, command: CommandObject):
         "sm": ("pic_stockmarket", "Stock Market picture"),
         "store": ("pic_store", "Main Store picture"),
         "onst": ("pic_online_store", "Online Store picture"),
-        "offst": ("pic_offline_store", "Offline Store picture")
+        "offst": ("pic_offline_store", "Offline Store picture"),
+        "sd": ("shard_drop_pic", "Shard Drop picture")
     }
     
     key, label = target_map[mode]
@@ -1620,7 +1622,7 @@ def build_admin_help_text(page: str = "main") -> str:
             "/unlock_drop [anime] - Let a locked series drop again\n"
             "/hide on|off [anime] - Show or hide a series in /cardlists\n"
             "/hide status - List series hidden from /cardlists\n"
-            "/up [mode] - Update interface images (reply to an image): st, hp, lb, sm, store, onst, offst\n"
+            "/up [mode] - Update interface images (reply to an image): st, hp, lb, sm, store, onst, offst, sd\n"
             "/ab, /eb, /rb, /lbanner - Add, edit, remove and list profile banners\n"
             "/set_default [banner_id] - Set the default banner\n"
             "/lock_banner, /unlock_banner - Lock or unlock a banner\n"

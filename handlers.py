@@ -32,7 +32,7 @@ from config import (
     add_bonus, get_bonus, NEW_PLAYER_DAYS, WELCOME_GIFT_DAYS, WELCOME_GIFT_SHARDS, FIRST_CARD_MSG,
     account_age_days, is_new_player, can_claim_welcome_gift, is_first_card_bound,
     active_shard_drops, SHARD_DROP_CHANCE, SHARD_DROP_REWARD, SHARD_DROP_SLOTS,
-    SHARD_DROP_MIN_MESSAGES, SHARD_DROP_EXPIRE_SECS, SHARD_DROP_IMAGE_URL
+    SHARD_DROP_MIN_MESSAGES, SHARD_DROP_EXPIRE_SECS
 )
 from vlog import log_action
 
@@ -1091,7 +1091,6 @@ async def expire_drop(chat_id: str, msg_id: int):
 # ==========================================
 # SHARD DROPS (a rare alternative to a card drop)
 # ==========================================
-_shard_drop_photo = {"id": None}   # Telegram file_id of the drop image once it has been uploaded
 
 
 def _shard_drop_kb() -> InlineKeyboardMarkup:
@@ -1170,50 +1169,6 @@ async def expire_shard_drop(chat_id: str, msg_id: int):
         await _edit_shard_drop(int(chat_id), msg_id, _shard_drop_caption(state, ended=True), None)
 
 
-def _fit_shard_pic(raw: bytes) -> bytes:
-    """Re-frames the drop image so Telegram's chat bubble never crops it.
-    Landscape up to ~16:9 is kept as is, portrait goes onto a square canvas and very wide
-    images onto a 16:9 canvas. The whole picture stays visible (blurred copy fills the gaps)."""
-    import io
-    from PIL import Image, ImageFilter
-    img = Image.open(io.BytesIO(raw)).convert("RGB")
-    w, h = img.size
-    r = w / h
-    MAXS = 1280
-    if 1.0 <= r <= 1.8:
-        k = min(1.0, MAXS / max(w, h))
-        out = img.resize((max(1, int(w * k)), max(1, int(h * k)))) if k < 1 else img
-    else:
-        if r < 1.0:
-            cw, ch = MAXS, MAXS               # portrait -> square
-        else:
-            cw, ch = MAXS, 720                # extra wide -> 16:9
-        bg = img.resize((cw, ch)).filter(ImageFilter.GaussianBlur(30))
-        scale = min(cw / w, ch / h)
-        fg = img.resize((max(1, int(w * scale)), max(1, int(h * scale))))
-        bg.paste(fg, ((cw - fg.width) // 2, (ch - fg.height) // 2))
-        out = bg
-    buf = io.BytesIO()
-    out.save(buf, format="JPEG", quality=92)
-    return buf.getvalue()
-
-
-async def _shard_pic_input(pic: str):
-    """file_id -> used as is. URL -> downloaded and fitted to 16:9 (falls back to the URL if that fails)."""
-    if not str(pic).startswith("http"):
-        return pic
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-            async with session.get(pic) as r:
-                r.raise_for_status()
-                raw = await r.read()
-        fitted = await asyncio.to_thread(_fit_shard_pic, raw)
-        return BufferedInputFile(fitted, filename="shard_drop.jpg")
-    except Exception as e:
-        print(f"[SHARD DROP] Could not fit image ({e}); sending original")
-        return pic
-
-
 async def _trigger_shard_drop(chat_id: int) -> bool:
     """Posts a shard drop. Returns False if it could not be posted (the caller then drops a card)."""
     cid = str(chat_id)
@@ -1224,13 +1179,13 @@ async def _trigger_shard_drop(chat_id: int) -> bool:
              "slots": SHARD_DROP_SLOTS, "claimed": []}
     caption = _shard_drop_caption(state)
     kb      = _shard_drop_kb()
-    pic     = db.get("settings", {}).get("shard_drop_pic") or _shard_drop_photo["id"] or SHARD_DROP_IMAGE_URL
+    pic     = db.get("settings", {}).get("shard_drop_pic")   # set with /up sd
 
     try:
-        msg = await bot.send_photo(chat_id=chat_id, photo=await _shard_pic_input(pic), caption=caption,
+        if not pic:
+            raise ValueError("no shard drop picture set (use /up sd)")
+        msg = await bot.send_photo(chat_id=chat_id, photo=pic, caption=caption,
                                    reply_markup=kb, parse_mode=ParseMode.HTML)
-        if msg.photo:
-            _shard_drop_photo["id"] = msg.photo[-1].file_id
     except Exception as e:
         print(f"[SHARD DROP] Image send failed ({e}); sending text instead")
         try:
