@@ -9,7 +9,7 @@ import time
 from contextlib import asynccontextmanager
 
 import uvicorn
-try:   # faster event loop (pip install uvloop) - Linux/macOS only
+try:   # faster event loop (pip install uvloop) - Linux/macOS onlyy
     import uvloop
     asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 except Exception:
