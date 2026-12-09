@@ -3142,6 +3142,24 @@ _JOIN_TARGETS = (
     ("news", "News Channel", config.NEWS_CHANNEL_USERNAME, config.NEWS_CHANNEL_LINK),
 )
 
+def _get_join_targets() -> list:
+    """Live /redeem force-join list as (key, label, chat, link) tuples.
+    Nothing saved in the DB = the defaults (main group + news channel).
+    Edited with the /forcejoin panel (a_handlers.py)."""
+    saved = load_db().get("settings", {}).get("redeem_join_targets")
+    if saved is None:
+        return list(_JOIN_TARGETS)
+    return [(t["key"], t["label"], t["chat"], t["link"]) for t in saved]
+
+
+def _save_join_targets(targets: list) -> None:
+    db = load_db()
+    db.setdefault("settings", {})["redeem_join_targets"] = [
+        {"key": k, "label": l, "chat": c, "link": ln} for k, l, c, ln in targets
+    ]
+    save_db()
+
+
 # Only /seize uses this cache (it fires on every guess in busy groups).
 # /redeem ALWAYS does a live check: caching there let users leave the news
 # channel and still redeem until the cache expired.
@@ -3196,9 +3214,12 @@ async def _is_joined(key: str, chat, uid_int: int, use_cache: bool = False):
 async def _missing_joins(uid_int: int) -> list:
     """Targets the user still has to join, as (key, label, link, unverified).
     Joined targets are left out entirely so no button is shown for them."""
-    results = await asyncio.gather(*(_is_joined(k, chat, uid_int) for k, _, chat, _ in _JOIN_TARGETS))
+    targets = _get_join_targets()
+    if not targets:
+        return []
+    results = await asyncio.gather(*(_is_joined(k, chat, uid_int) for k, _, chat, _ in targets))
     missing = []
-    for (key, label, _chat, link), joined in zip(_JOIN_TARGETS, results):
+    for (key, label, _chat, link), joined in zip(targets, results):
         if joined is True:
             continue
         missing.append((key, label, link, joined is None))
@@ -3281,17 +3302,17 @@ def _anycard_pool(db: dict, rarity: str | None = None, exclude_ids=()) -> dict:
 def _join_prompt(missing: list, uid_int: int):
     """(text, keyboard) for the join gate. Only chats not yet joined get a
     Join button; a Check Again button always sits underneath."""
-    rows = [[InlineKeyboardButton(text=f"Join {label}", url=link)]
-            for _key, label, link, _unverified in missing]
+    rows = [[_join_btn(label, link, key)]
+            for key, label, link, _unverified in missing]
     rows.append([_styled_btn("Check Again", f"redeem_recheck_{uid_int}", "success")])
     lines = [
-        ("<b>▸ Join our main group and news channel to redeem promo codes!</b>"
+        ("<b>▸ Join all of these chats to redeem promo codes!</b>"
          if len(missing) > 1 else
-         f"<b>▸ Join our {missing[0][1].lower()} to redeem promo codes!</b>"),
+         f"<b>▸ Join {_html.escape(missing[0][1])} to redeem promo codes!</b>"),
         ""
     ]
     for _key, label, link, _unverified in missing:
-        lines.append(f"<b>↳ {label} :</b> {link.replace('https://', '')}")
+        lines.append(f"<b>↳ {_html.escape(label)} :</b> {_html.escape(link.replace('https://', ''))}")
     if any(u for *_, u in missing):
         lines.append("")
         lines.append("<i>I couldn't verify one of these right now. If you already joined, "
@@ -3336,6 +3357,42 @@ async def redeem_recheck_cb(cq: CallbackQuery):
         pass
     names = " and ".join(label for _k, label, _l, _u in missing)
     await cq.answer(f"You have not joined the {names} yet.", show_alert=True)
+
+
+# ==========================================
+# /redeem FORCE-JOIN SETTINGS (edited from the /forcejoin panel in a_handlers.py)
+# ==========================================
+def _fj_settings() -> dict:
+    return load_db().setdefault("settings", {})
+
+
+def _get_join_style(key: str) -> str:
+    return _fj_settings().get("redeem_join_styles", {}).get(key, "plain")
+
+
+def _get_join_btn_text(key: str, label: str) -> str:
+    return _fj_settings().get("redeem_join_btn", {}).get(key) or f"Join {label}"
+
+
+def _fj_set_map(name: str, key: str, value) -> None:
+    m = _fj_settings().setdefault(name, {})
+    if value is None:
+        m.pop(key, None)
+    else:
+        m[key] = value
+    save_db()
+
+
+def _join_btn(label: str, link: str, key: str) -> InlineKeyboardButton:
+    """The url 'Join ...' button users see, with the admin's chosen name + colour."""
+    kw = {"text": _get_join_btn_text(key, label), "url": link}
+    style = _get_join_style(key)
+    if style != "plain":
+        try:
+            return InlineKeyboardButton(**kw, style=style)
+        except Exception:
+            pass
+    return InlineKeyboardButton(**kw)
 
 
 # ==========================================

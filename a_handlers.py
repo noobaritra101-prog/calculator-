@@ -1,4 +1,5 @@
 import io
+import re
 import ast
 import copy
 import os
@@ -32,7 +33,11 @@ from config import (
     QUERY_GROUP_ID, active_drops, get_bonus, active_shard_drops
 )
 
-from handlers import _seed_builtin_promos, _trigger_shard_drop
+from handlers import (
+    _seed_builtin_promos, _trigger_shard_drop,
+    _get_join_targets, _save_join_targets, _fj_settings, _get_join_style,
+    _get_join_btn_text, _fj_set_map, _join_btn,
+)
 
 # deck.py owns the ad-reward system and its shared error logger — reuse the
 # same objects here rather than duplicating them, so /dlog and /bug read the
@@ -1649,6 +1654,7 @@ def build_admin_help_text(page: str = "main") -> str:
             "/add_promo - Create a promo code (shard rewards are Redeem Shards)\n"
             "/list_promos - View all active promo codes\n"
             "/del_promo [code] - Delete a promo code\n"
+            "/forcejoin - Manage the chats users must join to /redeem (add, remove, button name, colour)\n"
             "/store_stats - Store statistics (DM only)\n"
             "/stockstats - Stock market statistics\n"
             "/fad on|off - For 24 hours, airdrop daily cards roll Divine\n"
@@ -1690,7 +1696,7 @@ def build_admin_help_text(page: str = "main") -> str:
         "Pick a category below.\n\n"
         "Cards - cards, drops, banners and Sunday Specials\n"
         "Users - lookups, bans and logs\n"
-        "Economy - promo codes, store, stocks and ads\n"
+        "Economy - promo codes, force join, store, stocks and ads\n"
         "Games - game statistics and images\n"
         "System - bot status, backups, broadcast and queries"
     )
@@ -2102,6 +2108,261 @@ async def admin_help_cb(cq: CallbackQuery):
     except TelegramBadRequest:
         pass
     await cq.answer()
+
+# ==========================================
+# /redeem FORCE-JOIN PANEL (/forcejoin) [ADMIN ONLY]
+# One message, edited in place with buttons: add / remove chats, rename each
+# Join button, pick its colour. The data helpers (_get_join_targets, _join_btn,
+# ...) live in handlers.py because the /redeem gate itself uses them.
+# ==========================================
+_FJ_STYLES = (("primary", "Blue"), ("success", "Green"), ("danger", "Red"), ("plain", "Plain"))
+_FJ_NAMES = dict(_FJ_STYLES)
+_fj_pending: dict = {}   # admin uid -> {"act", "key", "chat_id", "mid", "ts"}
+
+
+def _fj_btn(text: str, data: str, style: str = "plain") -> InlineKeyboardButton:
+    if style != "plain":
+        try:
+            return InlineKeyboardButton(text=text, callback_data=data, style=style)
+        except Exception:
+            pass
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def _parse_chat_ref(raw: str):
+    raw = raw.strip()
+    low = raw.lower()
+    for pre in ("https://t.me/", "http://t.me/", "t.me/"):
+        if low.startswith(pre):
+            raw = raw[len(pre):].split("?")[0].strip("/")
+            if not raw or raw.startswith("+") or raw.lower().startswith("joinchat"):
+                return None
+            return "@" + raw
+    if raw.startswith("@") and len(raw) > 1:
+        return raw
+    if raw.lstrip("-").isdigit():
+        return int(raw)
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", raw):
+        return "@" + raw
+    return None
+
+
+def _fj_home(note: str = ""):
+    custom = _fj_settings().get("redeem_join_targets") is not None
+    targets = _get_join_targets()
+    lines = []
+    if note:
+        lines += [note, ""]
+    lines.append(f"<b>Force Join - /redeem</b> <i>({'custom' if custom else 'default'})</i>")
+    lines.append("")
+    rows = []
+    if not targets:
+        lines.append("<i>No chats required - anyone can /redeem.</i>")
+    for i, (key, label, _chat, _link) in enumerate(targets, 1):
+        st = _get_join_style(key)
+        lines.append(f"<b>{i}. {_html_esc(label)}</b> - {_FJ_NAMES[st]}")
+        rows.append([_fj_btn(f"{i}. {_get_join_btn_text(key, label)}", f"fj:o:{key}", st)])
+    lines += ["", "<i>Tap a chat to edit its button name or colour, or remove it.</i>"]
+    rows.append([_fj_btn("Add chat", "fj:a"), _fj_btn("Reset", "fj:z")])
+    rows.append([_fj_btn("Close", "fj:q", "danger")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _fj_find(key: str):
+    return next((t for t in _get_join_targets() if t[0] == key), None)
+
+
+def _fj_detail(key: str, note: str = ""):
+    t = _fj_find(key)
+    if not t:
+        return _fj_home("That chat is no longer in the list.")
+    _k, label, chat, link = t
+    lines = [note, ""] if note else []
+    lines += [f"<b>{_html_esc(label)}</b>",
+              f"Chat: <code>{_html_esc(str(chat))}</code>",
+              f"Button name: <b>{_html_esc(_get_join_btn_text(key, label))}</b>",
+              f"Colour: {_FJ_NAMES[_get_join_style(key)]}",
+              "", "<i>The top button is a live preview of what users see.</i>"]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [_join_btn(label, link, key)],
+        [_fj_btn("Button name", f"fj:r:{key}"), _fj_btn("Colour", f"fj:c:{key}")],
+        [_fj_btn("Remove", f"fj:d:{key}", "danger")],
+        [_fj_btn("Back", "fj:h")],
+    ])
+    return "\n".join(lines), kb
+
+
+def _fj_colour(key: str):
+    cur = _get_join_style(key)
+    btns = [_fj_btn(name + (" (current)" if s == cur else ""), f"fj:s:{key}:{s}", s)
+            for s, name in _FJ_STYLES]
+    return "<b>Pick a button colour</b>", InlineKeyboardMarkup(inline_keyboard=[
+        btns[:2], btns[2:], [_fj_btn("Back", f"fj:o:{key}")]])
+
+
+def _fj_prompt(text: str):
+    return text, InlineKeyboardMarkup(inline_keyboard=[[_fj_btn("Cancel", "fj:x")]])
+
+
+def _fj_confirm(text: str, yes: str, no: str):
+    return text, InlineKeyboardMarkup(inline_keyboard=[[
+        _fj_btn("Yes", yes, "danger"), _fj_btn("Cancel", no)]])
+
+
+async def _fj_edit(msg, view) -> None:
+    try:
+        await msg.edit_text(view[0], parse_mode=ParseMode.HTML, reply_markup=view[1])
+    except (TelegramBadRequest, TelegramForbiddenError):
+        pass
+
+
+async def _fj_add_chat(text: str, admin_id: int) -> str:
+    parts = text.split()
+    ref = _parse_chat_ref(parts[0]) if parts else None
+    if ref is None:
+        return ("Couldn't read that. Send <code>@username</code> or the chat id "
+                "(<code>-100...</code>), plus an invite link for private chats.")
+    try:
+        chat = await bot.get_chat(ref)
+    except Exception:
+        return "Can't find that chat. Is the bot a member/admin there?"
+    try:   # must be verifiable, or every /redeem would be blocked
+        await bot.get_chat_member(chat.id, admin_id)
+    except Exception:
+        return "The bot can't check members there. Make it an <b>admin</b> first, then try again."
+    if chat.username:
+        link = f"https://t.me/{chat.username}"
+    elif len(parts) > 1 and parts[1].lower().startswith(("https://t.me/", "http://t.me/", "t.me/")):
+        link = parts[1] if parts[1].lower().startswith("http") else "https://" + parts[1]
+    else:
+        try:
+            link = await bot.export_chat_invite_link(chat.id)
+        except Exception:
+            return ("That chat has no public @username. Send the id and an invite link: "
+                    "<code>-100123... https://t.me/+xxxx</code>")
+    current = _get_join_targets()
+    ids = {str(chat.id), (chat.username or "").lower()}
+    if any(str(t[2]).lstrip("@").lower() in ids for t in current):
+        return "That chat is already in the list."
+    label = (chat.title or chat.username or str(chat.id))[:30]
+    current.append((f"c{abs(chat.id)}", label, chat.id, link))
+    _save_join_targets(current)
+    return f"Added <b>{_html_esc(label)}</b>."
+
+
+@main_router.message(Command("forcejoin"))
+async def forcejoin_cmd(message: Message):
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    text, kb = _fj_home()
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@main_router.callback_query(F.data.startswith("fj:"))
+async def forcejoin_cb(cq: CallbackQuery):
+    if cq.from_user.id not in ADMIN_IDS:
+        await cq.answer("Restricted to administrators.", show_alert=True)
+        return
+    p = cq.data.split(":")
+    act = p[1] if len(p) > 1 else ""
+    key = p[2] if len(p) > 2 else ""
+    uid = cq.from_user.id
+    msg = cq.message
+
+    if act not in ("r", "a"):
+        _fj_pending.pop(uid, None)
+
+    if act == "h":
+        await _fj_edit(msg, _fj_home())
+    elif act == "o":
+        await _fj_edit(msg, _fj_detail(key))
+    elif act == "c":
+        await _fj_edit(msg, _fj_colour(key))
+    elif act == "s" and len(p) > 3 and p[3] in _FJ_NAMES:
+        _fj_set_map("redeem_join_styles", key, None if p[3] == "plain" else p[3])
+        await _fj_edit(msg, _fj_detail(key, "Colour updated."))
+    elif act == "r":
+        t = _fj_find(key)
+        if not t:
+            await _fj_edit(msg, _fj_home("That chat is no longer in the list."))
+        else:
+            _fj_pending[uid] = {"act": "rename", "key": key, "chat_id": msg.chat.id,
+                                "mid": msg.message_id, "ts": time.time()}
+            await _fj_edit(msg, _fj_prompt(
+                f"<b>Button name</b>\nSend the new text for <b>{_html_esc(t[1])}</b>'s button "
+                f"(max 40 chars).\nSend <code>default</code> to restore \"Join {_html_esc(t[1])}\"."))
+    elif act == "a":
+        _fj_pending[uid] = {"act": "add", "key": "", "chat_id": msg.chat.id,
+                            "mid": msg.message_id, "ts": time.time()}
+        await _fj_edit(msg, _fj_prompt(
+            "<b>Add chat</b>\nSend <code>@username</code> or the chat id.\n"
+            "Private chat? Add an invite link after the id.\n"
+            "<i>The bot must be an admin there.</i>"))
+    elif act == "x":
+        await _fj_edit(msg, _fj_home())
+    elif act == "d":
+        t = _fj_find(key)
+        label = _html_esc(t[1]) if t else "this chat"
+        await _fj_edit(msg, _fj_confirm(f"<b>Remove {label}?</b>\nUsers will no longer need to join it.",
+                                         f"fj:dy:{key}", f"fj:o:{key}"))
+    elif act == "dy":
+        _save_join_targets([t for t in _get_join_targets() if t[0] != key])
+        _fj_set_map("redeem_join_styles", key, None)
+        _fj_set_map("redeem_join_btn", key, None)
+        await _fj_edit(msg, _fj_home("Removed."))
+    elif act == "z":
+        await _fj_edit(msg, _fj_confirm("<b>Reset to default?</b>\nMain group + news channel, "
+                                         "default button names and colours.", "fj:zy", "fj:h"))
+    elif act == "zy":
+        s = _fj_settings()
+        for k in ("redeem_join_targets", "redeem_join_styles", "redeem_join_btn"):
+            s.pop(k, None)
+        save_db()
+        await _fj_edit(msg, _fj_home("Reset to default."))
+    elif act == "q":
+        try:
+            await msg.delete()
+        except (TelegramBadRequest, TelegramForbiddenError):
+            pass
+    await cq.answer()
+
+
+def _fj_has_pending(m: Message) -> bool:
+    p = _fj_pending.get(m.from_user.id) if m.from_user else None
+    if not p or not m.text or m.text.startswith("/") or p["chat_id"] != m.chat.id:
+        return False
+    if time.time() - p["ts"] > 300:
+        _fj_pending.pop(m.from_user.id, None)
+        return False
+    return True
+
+
+@main_router.message(_fj_has_pending)
+async def forcejoin_input(message: Message):
+    p = _fj_pending.pop(message.from_user.id)
+    text = message.text.strip()
+    if p["act"] == "add":
+        view = _fj_home(await _fj_add_chat(text, message.from_user.id))
+    else:  # rename
+        key = p["key"]
+        if text.lower() == "default":
+            _fj_set_map("redeem_join_btn", key, None)
+            view = _fj_detail(key, "Button name restored.")
+        elif len(text) > 40:
+            view = _fj_detail(key, "Too long (max 40 characters).")
+        else:
+            _fj_set_map("redeem_join_btn", key, text)
+            view = _fj_detail(key, "Button name updated.")
+    try:
+        await message.delete()
+    except (TelegramBadRequest, TelegramForbiddenError):
+        pass
+    try:
+        await bot.edit_message_text(view[0], chat_id=p["chat_id"], message_id=p["mid"],
+                                    parse_mode=ParseMode.HTML, reply_markup=view[1])
+    except (TelegramBadRequest, TelegramForbiddenError):
+        pass
+
 
 # ==========================================
 # PROMOTIONAL CODES MANAGER (/add_promo) [ADMIN ONLY]
