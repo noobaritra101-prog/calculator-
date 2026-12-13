@@ -147,7 +147,10 @@ def _gcard_kick_refill(db: dict):
 
 
 def _gcard_view_kb(chat_id: int, message_id: int) -> InlineKeyboardMarkup:
-    """Builds a View button linking directly to the round's card message."""
+    """Builds a View button linking directly to the round's card message.
+    None in private chats: t.me/c/ links only exist for groups/channels."""
+    if chat_id > 0:
+        return None
     cid = str(chat_id)
     internal_id = cid[4:] if cid.startswith("-100") else cid.lstrip("-")
     link = f"https://t.me/c/{internal_id}/{message_id}"
@@ -294,14 +297,6 @@ async def _expire_gcard(cid_str: str, msg_id: int, chat_id: int):
 async def gcard_cmd(message: Message):
     uid_int = message.from_user.id
     if is_ghost_banned(uid_int) or is_shadow_banned(uid_int):
-        return
-
-    # Restrict execution within private direct messages (DMs)
-    if message.chat.type == ChatType.PRIVATE:
-        await message.reply(
-            "The <b>Card Guessing Game</b> can only be played in <b>group chats</b>.",
-            parse_mode=ParseMode.HTML
-        )
         return
 
     chat_id = message.chat.id
