@@ -263,6 +263,37 @@ async def check_and_reward_referral(user_id: str, db: dict):
 
 
 # ==========================================
+# DM-ONLY GUARD (/daily /weekly /roll /throw /referral)
+# ==========================================
+_dm_only_last: dict[str, float] = {}
+DM_ONLY_NOTICE_COOLDOWN = 30   # seconds; stops the bot itself spamming a group
+
+async def _dm_only(message: Message) -> bool:
+    """Returns True when the command was used outside a DM (and handles the reply),
+    so the caller should just `return`. Returns False in a DM."""
+    if message.chat.type == ChatType.PRIVATE:
+        return False
+    uid = str(message.from_user.id)
+    now = time.time()
+    if now - _dm_only_last.get(uid, 0) < DM_ONLY_NOTICE_COOLDOWN:
+        return True          # silently ignore repeats
+    _dm_only_last[uid] = now
+    try:
+        bot_info = await bot.me()
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Come here", url=f"https://t.me/{bot_info.username}")]
+        ])
+        await message.reply(
+            "🔒 This command can only be used in the bot's DM.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb
+        )
+    except (TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest):
+        pass
+    return True
+
+
+# ==========================================
 # DAILY REWARDS CLAIM SYSTEM (/daily)
 # ==========================================
 _daily_locks: dict[str, asyncio.Lock] = {}
@@ -271,6 +302,7 @@ _daily_locks: dict[str, asyncio.Lock] = {}
 async def daily_reward_cmd(message: Message):
     uid_int = message.from_user.id
     if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
+    if await _dm_only(message): return
 
     user_id = str(uid_int)
 
@@ -362,6 +394,7 @@ def _weekly_caption(card_data: dict, bio_bonus: bool, balance: int, tag: str) ->
 async def weekly_reward_cmd(message: Message):
     uid_int = message.from_user.id
     if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
+    if await _dm_only(message): return
 
     user_id = str(uid_int)
 
@@ -545,6 +578,7 @@ async def bio_check_again_cb(cq: CallbackQuery):
 async def bowling_roll_cmd(message: Message):
     uid_int = message.from_user.id
     if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
+    if await _dm_only(message): return
 
     user_id   = str(uid_int)
     db        = ensure_user(user_id, message.from_user.first_name, message.from_user.username)
@@ -627,6 +661,7 @@ async def bowling_roll_cmd(message: Message):
 async def basketball_throw_cmd(message: Message):
     uid_int = message.from_user.id
     if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
+    if await _dm_only(message): return
 
     user_id   = str(uid_int)
     db        = ensure_user(user_id, message.from_user.first_name, message.from_user.username)
@@ -2598,17 +2633,17 @@ def _help_page_text(page: str) -> str:
             "<b>⤷ /match</b> - Memory match in the Mini App\n"
             "<b>⤷ /versus</b> - Challenge a user to a card battle (reply to them)\n"
             "<b>⤷ /vslive</b> - See live Versus matches\n"
-            "<b>⤷ /roll</b> - Bowling, 10 tries\n"
-            "<b>⤷ /throw</b> - Basketball, 10 tries\n\n"
+            "<b>⤷ /roll</b> - Bowling, 10 tries (DM only)\n"
+            "<b>⤷ /throw</b> - Basketball, 10 tries (DM only)\n\n"
             "<b>Note:</b> <i>Shards from /gcard, /scramble, /match and /versus share one daily cap.</i>"
         )
     if page == "rewards":
         return (
             "<b>「 COMMANDS - REWARDS 」</b>\n\n"
-            "<b>⤷ /daily</b> - Claim your daily shards\n"
-            "<b>⤷ /weekly</b> - Claim weekly shards and a card\n"
+            "<b>⤷ /daily</b> - Claim your daily shards (DM only)\n"
+            "<b>⤷ /weekly</b> - Claim weekly shards and a card (DM only)\n"
             "<b>⤷ /airdrop</b> - Open the daily airdrop\n"
-            "<b>⤷ /referral</b> - Invite friends and earn rewards\n"
+            "<b>⤷ /referral</b> - Invite friends and earn rewards (DM only)\n"
             "<b>⤷ /redeem [code]</b> - Redeem a promo code (accounts 25+ days old)\n"
             "<b>⤷ /giftforme</b> - One-time welcome gift for accounts under 10 days old"
         )
@@ -2935,6 +2970,7 @@ def _referral_back_kb(user_id: str) -> list:
 async def referral_cmd(message: Message):
     uid_int = message.from_user.id
     if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
+    if await _dm_only(message): return
 
     user_id = str(uid_int)
     db      = ensure_user(user_id, message.from_user.first_name, message.from_user.username)
