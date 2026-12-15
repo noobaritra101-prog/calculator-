@@ -783,7 +783,7 @@ def _xmhelp_text(cat: str) -> str:
         ]
     elif cat == "solo":
         body = [
-            "[ SOLO GAMES ]",
+            "[ SOLO GAMES ] (bot DM only)",
             "",
             f"• /snowman — Collect {len(SNOWMAN_PARTS)} decorations via Search Snow ({SNOWMAN_SEARCHES_PER_DAY}/day) & game drops (max {SNOWMAN_DROP_DAILY_MAX}/day), equip to earn {SNOWMAN_DONE_CANDIES} {CANDY} + {SNOWMAN_DONE_SHARDS} 💠.",
             f"• /cookies — Pay dough ({', '.join(str(v[0]) for v in COOKIE_OVENS.values())} {CANDY}) and pull the tray out on time ({COOKIE_BAKES_PER_DAY}/day). Raw or burnt loses dough!",
@@ -2955,8 +2955,8 @@ XM_CODE = "CHRISTMAS"
 XM_CODE_MAX_CLAIMS = 4000                          # first 4,000 users
 XM_CODE_START = (2026, 12, 25)                     # claimable from 25 December 2026, 00:00 UTC
 XM_CODE_SHARDS = 800                               # fixed Nexus Shards
-XM_CODE_CANDY_RANGE = (800, 900)                   # random cakes 🎂 (rolled per player, inclusive)
-XM_CODE_TREATS = 10                                # random treat pieces (go to the treat bag, convert at /cakes)
+XM_CODE_CANDY_RANGE = (150, 200)                   # random cakes 🎂 (rolled per player, inclusive)
+XM_CODE_TREATS = 5                                 # random treat pieces (go to the treat bag, convert at /cakes)
 XM_CODE_TREAT_WEIGHTS = {"🍭": 50, "🍫": 30, "🍪": 20, "🥛": 10, "🧁": 2}   # relative weights per piece (sum 112)
 XM_CODE_CHANNEL = "@animenx_news"                  # same join gate as the normal /redeem
 XM_CODE_CHANNEL_LINK = "https://t.me/animenx_news"
@@ -3337,6 +3337,9 @@ async def _guard(message: Message):
 async def _cq_guard(cq: CallbackQuery, owner: str | None = None):
     """Callback checks. Returns (db, user, uid) or None."""
     u = cq.from_user
+    if cq.message and cq.message.chat.type != "private":
+        await _safe_answer(cq, "This 🎄 Xmas command can only be used in DM!!", show_alert=True)
+        return None
     if owner is not None and str(u.id) != str(owner):
         await _safe_answer(cq, "This isn't your game. Start your own!", show_alert=True)
         return None
@@ -3365,6 +3368,20 @@ def _name_of(user: dict, fallback: str = "Player") -> str:
     return _esc(str(user.get("first_name") or user.get("username") or fallback))
 
 
+async def _dm_only(message: Message, cmd: str) -> bool:
+    """Solo games edit their message a lot, so they only run in the bot's DM. True = go on."""
+    if message.chat.type == "private":
+        return True
+    try:
+        uname = (await bot.me()).username or "Animenx_bot"
+    except Exception:
+        uname = "Animenx_bot"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[_btn("ho ho here 🦌", "success", url=f"https://t.me/{uname}")]])
+    await message.reply(f"<b>This {XM_EMOJI} Xmas command can only be used in DM!!\n\n~ ho ho</b>",
+                        reply_markup=kb, parse_mode=HTML)
+    return False
+
+
 # ==========================================
 # /xmgames  (help + admin switch)
 # ==========================================
@@ -3384,7 +3401,7 @@ async def xmgames_cmd(message: Message, command: CommandObject):
         "[ GROUP ]",
         "/snowball - reply to a player and throw a snowball ❄️",
         "🎶 Carols drop randomly in groups: type the phrase first!",
-        "[ SOLO ]",
+        "[ SOLO ] (bot DM only)",
         "/chimney - drop gifts down chimneys 🏠",
         "/snowman - collect & equip snowman decorations ⛄",
         "/cookies - gingerbread timing game 🍪",
@@ -3860,6 +3877,8 @@ def _snowman_bag_kb(owner: str) -> InlineKeyboardMarkup:
 
 @main_router.message(Command("snowman"))
 async def snowman_cmd(message: Message):
+    if not await _dm_only(message, "snowman"):
+        return
     g = await _guard(message)
     if not g:
         return
@@ -4113,6 +4132,8 @@ def _cookie_baking_kb(owner: str) -> InlineKeyboardMarkup:
 
 @main_router.message(Command("cookies"))
 async def cookies_cmd(message: Message):
+    if not await _dm_only(message, "cookies"):
+        return
     g = await _guard(message)
     if not g:
         return
@@ -4331,6 +4352,8 @@ def _fire_confirm_kb(owner: str, bet: int) -> InlineKeyboardMarkup:
 
 @main_router.message(Command("fireplace"))
 async def fireplace_cmd(message: Message):
+    if not await _dm_only(message, "fireplace"):
+        return
     g = await _guard(message)
     if not g:
         return
@@ -4521,6 +4544,8 @@ def _chimney_kb(owner: str) -> InlineKeyboardMarkup:
 
 @main_router.message(Command("chimney"))
 async def chimney_cmd(message: Message):
+    if not await _dm_only(message, "chimney"):
+        return
     g = await _guard(message)
     if not g:
         return
