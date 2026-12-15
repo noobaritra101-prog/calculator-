@@ -46,15 +46,17 @@ What it adds
         /stxm login on|off [d]   turn the 7-night login event on / off on its own
         /stxm advent on|off [d]  turn /advent quests + the Quests tab on / off on its own
                                       ("on" with no event running starts the event with ONLY that part)
-        /stxm tot on|off         turn /cheer + /stocking on / off independently
+        /stxm tot on|off         turn /cheer + /stocking on / off (they also need the event running)
         /stxm extend <days>      add days to the running event
         /stxm decrease [days]    remove days from the running event (default 1)
         /stxm pause              freeze the event; remaining time is kept
         /stxm status             state, day number, login/advent/tot/games switches, card counts
         /stxm off                end the event now
-        /xcard on <db-id>        mark an existing card as a Christmas card
+        /xcard on <db-id> [login|store|both]  mark an existing card as a Christmas card (+ reward pool)
+        /xcard pool <db-id> login|store|both   move a Christmas card to the Login / Store pool
         /xcard off <db-id>       remove the mark
         /xcard list              list all Christmas cards
+        /xpool                   button menu: choose Login / Store pool -> Add / Remove / List cards
   • Christmas cards can be sold, bought, traded and gifted, but can't be burned
     (see xm_locked(), now used for burn only).
   • Marking: upload the card as usual (/add_card), then /xcard on <db-id>.
@@ -66,7 +68,7 @@ Hooks (small edits in deck.py / handlers.py):
   xm_locked(db, card_id) / xm_lock_text(action) -> blocks burn only
   quest_progress(user_id, key, amount=1, db=None)  -> bump a daily quest
       keys: shards, versus_play, versus_win, guess, scramble, seize, mines,
-            airdrop, roll, throw, burn, trade, store_buy
+            airdrop, roll, throw, burn, trade, store_buy, match, spin
   importing this module registers the commands on main_router.
 """
 import asyncio
@@ -131,7 +133,7 @@ LOGIN_EVENT = (
 )
 # Adsgram reward postback (create a rewarded block in the Adsgram dashboard and set its reward URL to):
 #   https://<your-worker>/api/christmas/ads/reward?userid=[userId]&secret=<XM_AD_SECRET>   (&key=... also works)
-XM_AD_SECRET = "gUz6e7bs0-TrdtHVtx7EAM63mMpfvQsc"   # same secret as ADSGRAM_REWARD_SECRET in deck.py
+XM_AD_SECRET = "Q3U2TToRyQ5kr_EY1BPVkf8pXnEzzlEb"   # same secret as ADSGRAM_REWARD_SECRET in deck.py
 # Catch-up window: when this many event days (or fewer) are left, or the event is past night 7, a player can
 # watch the ads of ALL missed nights together and claim them in one go (no reset to night 1).
 LOGIN_CATCHUP_DAYS_LEFT = 2
@@ -332,9 +334,10 @@ quest_day = advent_day
 
 
 def tot_enabled(db: dict, uid=None) -> bool:
-    """/cheer + /stocking are INDEPENDENT of the event, advent and login switches: they work for everyone
-    unless an admin turns them off with /stxm tot off."""
-    return bool(_state(db).get("tot_on", True))
+    """/cheer + /stocking only work while the Christmas event is running (event off, paused or ended =
+    off for everyone). On top of that an admin can switch them off with /stxm tot off. The advent and
+    login switches don't affect them."""
+    return _feature_on(db, "tot_on", uid)
 
 
 def _is_admin_id(uid: int) -> bool:
@@ -476,7 +479,7 @@ _XM_USAGE = ("<b>Usage:</b>\n"
              "<code>/stxm on [days]</code> — start login + advent\n"
              "<code>/stxm login on|off [days]</code>\n"
              "<code>/stxm advent on|off [days]</code>\n"
-             "<code>/stxm tot on|off</code> — /cheer + /stocking (work even when the event/advent is off)\n"
+             "<code>/stxm tot on|off</code> — /cheer + /stocking (only work while the event is running)\n"
              "<code>/stxm fixlogin</code> — restore wiped login nights + forgive missed nights\n"
              "<code>/stxm setlogin &lt;user_id&gt; &lt;nights&gt;</code> — set one player's login night\n"
              "<code>/stxm pause</code> | <code>extend &lt;days&gt;</code> | <code>decrease [days]</code> | <code>status</code> | <code>off</code>")
@@ -580,7 +583,7 @@ async def stxm_cmd(message: Message, command: CommandObject):
                             parse_mode=ParseMode.HTML)
         return
 
-    # ---- tot: /cheer + /stocking on or off (independent of the event) ----
+    # ---- tot: /cheer + /stocking on or off (they also need the event running) ----
     if sub in ("tot", "treat", "trick"):
         sw = parts[1].lower() if len(parts) > 1 else ""
         if sw not in ("on", "off"):
@@ -956,9 +959,14 @@ async def xcard_cmd(message: Message, command: CommandObject):
                                 parse_mode=ParseMode.HTML)
             return
         divines = sum(1 for _, c in cards if format_rarity(c.get("rarity", "")) == ADVENT_REWARD_RARITY)
-        chunks, cur = [], f"<b>「 {XM_EMOJI} CHRISTMAS CARDS 」</b> — {len(cards)} total, {divines} Divine\n━━━━━━━━━━━━━━━━━\n"
+        n_login = sum(1 for _, c in cards if xm_card_pool(c) == "login")
+        n_store = sum(1 for _, c in cards if xm_card_pool(c) == "store")
+        n_both = sum(1 for _, c in cards if xm_card_pool(c) == "both")
+        chunks, cur = [], (f"<b>「 {XM_EMOJI} CHRISTMAS CARDS 」</b> — {len(cards)} total, {divines} Divine\n"
+                           f"Login pool: {n_login} • Store pool: {n_store} • Both: {n_both}\n━━━━━━━━━━━━━━━━━\n")
         for cid, c in cards:
-            line = f"<code>{_esc(str(cid))}</code> — {_esc(str(c.get('name', '?')))} [{_esc(format_rarity(c.get('rarity', '')))}]\n"
+            line = (f"<code>{_esc(str(cid))}</code> — {_esc(str(c.get('name', '?')))} "
+                    f"[{_esc(format_rarity(c.get('rarity', '')))}] ({xm_card_pool(c)})\n")
             if len(cur) + len(line) > 3800:
                 chunks.append(cur)
                 cur = ""
@@ -968,6 +976,10 @@ async def xcard_cmd(message: Message, command: CommandObject):
             await message.reply(chunk, parse_mode=ParseMode.HTML)
         return
 
+    pool_only = False
+    if sub == "pool" and len(parts) >= 3:
+        sub, pool_only = "on", True   # /xcard pool <id> login|store|both is the same as /xcard on <id> <pool>
+        parts = ["on", parts[1], parts[2]]
     if sub in ("on", "off") and len(parts) >= 2:
         raw_cid = parts[1].strip()
         cid = raw_cid.upper()
@@ -981,18 +993,35 @@ async def xcard_cmd(message: Message, command: CommandObject):
             await message.reply(f"Card <code>{_esc(cid)}</code> not found.", parse_mode=ParseMode.HTML)
             return
         name = _esc(str(card.get("name", cid)))
+        pool_arg = parts[2].lower() if len(parts) >= 3 else ""
+        if pool_arg and pool_arg not in XM_POOLS + ("both",):
+            await message.reply("Pool must be <code>login</code>, <code>store</code> or <code>both</code>.", parse_mode=ParseMode.HTML)
+            return
         if sub == "on":
             if is_christmas_card(card):
-                await message.reply(f"{XM_EMOJI} <b>{name}</b> is already a Christmas card.", parse_mode=ParseMode.HTML)
+                if pool_arg:   # already Christmas: just move it to the given pool
+                    card["xm_pool"] = pool_arg if pool_arg in XM_POOLS else None
+                    if card["xm_pool"] is None:
+                        card.pop("xm_pool", None)
+                    save_db()
+                    await message.reply(f"{XM_EMOJI} <b>{name}</b> is now in the <b>{pool_arg}</b> pool.", parse_mode=ParseMode.HTML)
+                else:
+                    await message.reply(f"{XM_EMOJI} <b>{name}</b> is already a Christmas card.", parse_mode=ParseMode.HTML)
+                return
+            if pool_only:
+                await message.reply(f"<b>{name}</b> isn't a Christmas card yet. Use <code>/xcard on {_esc(str(cid))} {pool_arg}</code> first.", parse_mode=ParseMode.HTML)
                 return
             card["event"] = XM_EVENT_KEY
+            if pool_arg in XM_POOLS:
+                card["xm_pool"] = pool_arg
             save_db()
             owners = sum(1 for u in db.get("users", {}).values()
                          if (u.get("cards", {}).get(cid) or {}).get("amount", 0) > 0)
             note = (f"\n⚠️ <b>{owners}</b> player(s) already own it and can no longer burn it."
                     if owners else "")
             await message.reply(
-                f"{XM_EMOJI} <b>{name}</b> [{_esc(format_rarity(card.get('rarity', '')))}] is now a Christmas card.\n"
+                f"{XM_EMOJI} <b>{name}</b> [{_esc(format_rarity(card.get('rarity', '')))}] is now a Christmas card "
+                f"(<b>{xm_card_pool(card)}</b> pool).\n"
                 f"<i>Tradable and giftable, but cannot be burned.</i>{note}",
                 parse_mode=ParseMode.HTML)
         else:
@@ -1000,6 +1029,7 @@ async def xcard_cmd(message: Message, command: CommandObject):
                 await message.reply(f"<b>{name}</b> isn't a Christmas card.", parse_mode=ParseMode.HTML)
                 return
             card.pop("event", None)
+            card.pop("xm_pool", None)
             save_db()
             extra = (f"\n⚠️ The name still contains {XM_EMOJI}, so it still counts as Christmas — "
                      f"rename it with /edit_card too." if XM_EMOJI in str(card.get("name", "")) else "")
@@ -1007,9 +1037,237 @@ async def xcard_cmd(message: Message, command: CommandObject):
         return
 
     await message.reply(
-        "<b>Usage:</b>\n<code>/xcard on DB-XXXXXX</code> — mark as Christmas card\n"
+        "<b>Usage:</b>\n<code>/xcard on DB-XXXXXX [login|store|both]</code> — mark as Christmas card (optionally into the Login or Store reward pool)\n"
+        "<code>/xcard pool DB-XXXXXX login|store|both</code> — change a card's pool\n"
         "<code>/xcard off DB-XXXXXX</code> — remove the mark\n<code>/xcard list</code> — all Christmas cards",
         parse_mode=ParseMode.HTML)
+
+
+# ==========================================
+# /xpool — button menu for the LOGIN and STORE reward pools (owner + admins)
+#   /xpool -> [Login] [Store] -> [Add] [Remove] / [List]; Add/Remove ask for a DB id or the exact card name.
+# ==========================================
+_XPOOL_WAIT: dict = {}           # admin user id -> {"pool", "action", "chat", "t"} while the bot waits for ids/names
+_XPOOL_WAIT_SECS = 300
+_XPOOL_LABEL = {"login": "🎁 Login", "store": "🛒 Store"}
+
+
+def _xpool_cards(db: dict, pool: str) -> list:
+    """Christmas cards that can come out of `pool` (its own cards + shared/untagged ones)."""
+    out = [(cid, c) for cid, c in db.get("global_cards", {}).items()
+           if is_christmas_card(c) and xm_card_pool(c) in (pool, "both")]
+    out.sort(key=lambda kv: (str(kv[1].get("rarity", "")), str(kv[1].get("name", "")).lower()))
+    return out
+
+
+def _xpool_line(cid, c) -> str:
+    return (f"<code>{_esc(str(cid))}</code> — {_esc(str(c.get('name', '?')))} "
+            f"[{_esc(format_rarity(c.get('rarity', '')))}]")
+
+
+def _xpool_home_text(db: dict) -> str:
+    cards = [c for c in db.get("global_cards", {}).values() if is_christmas_card(c)]
+    n = {k: sum(1 for c in cards if xm_card_pool(c) == k) for k in ("login", "store", "both", "none")}
+    return (
+        f"<b>「 {XM_EMOJI} REWARD POOLS 」</b>\n━━━━━━━━━━━━━━━━━\n"
+        f"🎁 Login pool: {n['login']} cards\n"
+        f"🛒 Store pool: {n['store']} cards\n"
+        f"🔀 Shared (untagged): {n['both']} • Unassigned: {n['none']}\n\n"
+        "<b>Choose pool</b>"
+    )
+
+
+def _xpool_home_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        _btn("Login", "primary", callback_data="xpl_login"),
+        _btn("Store", "primary", callback_data="xpl_store"),
+    ]])
+
+
+def _xpool_menu_text(db: dict, pool: str) -> str:
+    own = sum(1 for c in db.get("global_cards", {}).values() if is_christmas_card(c) and xm_card_pool(c) == pool)
+    shared = sum(1 for c in db.get("global_cards", {}).values() if is_christmas_card(c) and xm_card_pool(c) == "both")
+    what = "night 7 Christmas card" if pool == "login" else "Mystery Christmas Card in /xmstore"
+    return (f"<b>「 {_XPOOL_LABEL[pool].upper()} POOL 」</b>\n━━━━━━━━━━━━━━━━━\n"
+            f"Feeds: {what}\n"
+            f"Cards: {own} in this pool + {shared} shared")
+
+
+def _xpool_menu_kb(pool: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_btn("Add", "success", callback_data=f"xpl_{pool}_add"),
+         _btn("Remove", "danger", callback_data=f"xpl_{pool}_rem")],
+        [_btn("List", "primary", callback_data=f"xpl_{pool}_list")],
+        [_btn("Back", callback_data="xpl_home")],
+    ])
+
+
+def _xpool_resolve(gc: dict, token: str):
+    """DB id (case-insensitive) or EXACT card name (case-insensitive) -> list of (id, card)."""
+    token = token.strip()
+    if not token:
+        return []
+    if token in gc:
+        return [(token, gc[token])]
+    up = token.upper()
+    for k, v in gc.items():
+        if str(k).upper() == up:
+            return [(k, v)]
+    low = token.lower()
+    return [(k, v) for k, v in gc.items() if str(v.get("name", "")).strip().lower() == low]
+
+
+def _xpool_tokens(text: str) -> list:
+    """One entry per line / comma. A line of space-separated DB ids is split into several ids."""
+    out = []
+    for chunk in text.replace(",", "\n").split("\n"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        words = chunk.split()
+        if len(words) > 1 and all(w.upper().startswith("DB-") for w in words):
+            out += words
+        else:
+            out.append(chunk)
+    return out
+
+
+async def _xpool_show(cq: CallbackQuery, text: str, kb: InlineKeyboardMarkup) -> None:
+    try:
+        await cq.message.edit_text(text, parse_mode=HTML, reply_markup=kb)
+    except Exception:
+        pass   # "message is not modified" etc.
+
+
+@main_router.message(Command("xpool"))
+async def xpool_cmd(message: Message):
+    if not _is_admin(message):
+        return
+    _XPOOL_WAIT.pop(message.from_user.id, None)
+    await message.reply(_xpool_home_text(load_db()), parse_mode=HTML, reply_markup=_xpool_home_kb())
+
+
+@main_router.callback_query(F.data.startswith("xpl_"))
+async def xpool_cb(cq: CallbackQuery):
+    if not _is_admin_id(cq.from_user.id):
+        await _safe_answer(cq, "Only the owner and admins can use this.", show_alert=True)
+        return
+    parts = cq.data.split("_")            # xpl_home | xpl_<pool> | xpl_<pool>_<add|rem|list>
+    key = parts[1] if len(parts) > 1 else "home"
+    act = parts[2] if len(parts) > 2 else ""
+    await _safe_answer(cq)
+    _XPOOL_WAIT.pop(cq.from_user.id, None)
+    db = load_db()
+
+    if key == "home":
+        await _xpool_show(cq, _xpool_home_text(db), _xpool_home_kb())
+        return
+    if key not in XM_POOLS:
+        return
+    if not act:
+        await _xpool_show(cq, _xpool_menu_text(db, key), _xpool_menu_kb(key))
+        return
+
+    if act in ("add", "rem"):
+        _XPOOL_WAIT[cq.from_user.id] = {"pool": key, "action": act, "chat": cq.message.chat.id, "t": time.time()}
+        verb = "add to" if act == "add" else "remove from"
+        await _xpool_show(
+            cq,
+            f"<b>{_XPOOL_LABEL[key]} pool — {'Add' if act == 'add' else 'Remove'}</b>\n\n"
+            f"Send the <b>DB id</b> or the <b>exact card name</b> to {verb} the {key} pool.\n"
+            "You can send several: one per line (or DB ids separated by spaces).",
+            InlineKeyboardMarkup(inline_keyboard=[[_btn("Cancel", "danger", callback_data=f"xpl_{key}")]]),
+        )
+        return
+
+    if act == "list":
+        cards = _xpool_cards(db, key)
+        head = f"<b>「 {_XPOOL_LABEL[key].upper()} POOL 」</b> — {len(cards)} cards\n━━━━━━━━━━━━━━━━━\n"
+        if not cards:
+            body = "Empty. Use ➕ Add."
+        else:
+            body = "\n".join(_xpool_line(cid, c) + (" <i>(shared)</i>" if xm_card_pool(c) == "both" else "")
+                             for cid, c in cards)
+        text = head + body
+        back = InlineKeyboardMarkup(inline_keyboard=[[_btn("Back", callback_data=f"xpl_{key}")]])
+        if len(text) <= 3900:
+            await _xpool_show(cq, text, back)
+        else:   # long pool: send in pieces, keep the menu on the last one
+            chunks, cur = [], head
+            for line in body.split("\n"):
+                if len(cur) + len(line) > 3800:
+                    chunks.append(cur)
+                    cur = ""
+                cur += line + "\n"
+            chunks.append(cur)
+            for i, ch in enumerate(chunks):
+                await cq.message.answer(ch, parse_mode=HTML, reply_markup=back if i == len(chunks) - 1 else None)
+
+
+def _xpool_waiting(message: Message) -> bool:
+    if not message.from_user or not message.text or message.text.startswith("/"):
+        return False
+    w = _XPOOL_WAIT.get(message.from_user.id)
+    if not w:
+        return False
+    if time.time() - w["t"] > _XPOOL_WAIT_SECS:
+        _XPOOL_WAIT.pop(message.from_user.id, None)
+        return False
+    return w["chat"] == message.chat.id
+
+
+@main_router.message(F.text, _xpool_waiting)
+async def xpool_input(message: Message):
+    w = _XPOOL_WAIT.pop(message.from_user.id, None)
+    if not w:
+        return
+    pool, act = w["pool"], w["action"]
+    other = "store" if pool == "login" else "login"
+    db = load_db()
+    gc = db.get("global_cards", {})
+    done, notes, missing = [], [], []
+    for token in _xpool_tokens(message.text):
+        found = _xpool_resolve(gc, token)
+        if not found:
+            missing.append(token)
+            continue
+        if len(found) > 1:
+            ids = ", ".join(f"<code>{_esc(str(k))}</code>" for k, _ in found[:6])
+            notes.append(f"“{_esc(token)}” matches {len(found)} cards — send the DB id instead: {ids}")
+            continue
+        cid, card = found[0]
+        name = _esc(str(card.get("name", cid)))
+        cur = xm_card_pool(card)
+        if act == "add":
+            if not is_christmas_card(card):
+                card["event"] = XM_EVENT_KEY
+                notes.append(f"{name} was marked as a Christmas card.")
+            if cur == other:
+                notes.append(f"{name} moved from the {other} pool.")
+            card["xm_pool"] = pool
+            done.append(f"{name}  <code>{_esc(str(cid))}</code>")
+        else:
+            if not is_christmas_card(card) or cur not in (pool, "both"):
+                notes.append(f"{name} is not in the {pool} pool.")
+                continue
+            card["xm_pool"] = other if cur == "both" else "none"   # shared -> keep only the other pool
+            done.append(f"{name}  <code>{_esc(str(cid))}</code>")
+    save_db()
+
+    lines = []
+    if done:
+        verb = "Added to" if act == "add" else "Removed from"
+        lines.append(f"{XM_EMOJI} <b>{verb} {pool} pool:</b>\n• " + "\n• ".join(done))
+    if notes:
+        lines.append("\n".join(notes))
+    if missing:
+        lines.append("<b>Not found:</b> " + ", ".join(f"<code>{_esc(m)}</code>" for m in missing)
+                     + "\n<i>Send a DB id or the exact card name.</i>")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [_btn("Add more" if act == "add" else "Remove more", "primary", callback_data=f"xpl_{pool}_{act}")],
+        [_btn("List", callback_data=f"xpl_{pool}_list"), _btn("Back", callback_data=f"xpl_{pool}")],
+    ])
+    await message.reply("\n\n".join(lines) or "Nothing changed.", parse_mode=HTML, reply_markup=kb)
 
 
 # ==========================================
@@ -1177,20 +1435,34 @@ def _locked_series(db: dict) -> set:
     return {str(a).lower().strip() for a in db.get("settings", {}).get("locked_animes", []) or []}
 
 
-def _pick_card(db: dict, rarities, christmas: bool):
+XM_POOLS = ("login", "store")    # separate Christmas-card reward pools (a card with no pool tag feeds both)
+
+
+def xm_card_pool(card: dict) -> str:
+    """'login', 'store' or 'both' (untagged) for a Christmas card."""
+    p = str((card or {}).get("xm_pool", "") or "").lower()
+    if p == "none":      # removed from both pools via /xpool
+        return "none"
+    return p if p in XM_POOLS else "both"
+
+
+def _pick_card(db: dict, rarities, christmas: bool, pool: str | None = None):
     """Random global card in one of `rarities`.
       christmas=True  -> ONLY cards marked Christmas (is_christmas_card). The series lock is ignored,
                          because Christmas series are normally kept locked so they never drop.
+                         `pool` ('login' / 'store') limits it to cards of that reward pool (+ untagged 'both' cards).
       christmas=False -> ONLY non-Christmas cards from UNLOCKED series (not in /lock_drop)."""
     if isinstance(rarities, str):
         rarities = (rarities,)
     locked = set() if christmas else _locked_series(db)
-    pool = {
+    pool_cards = {
         cid: c for cid, c in db.get("global_cards", {}).items()
         if format_rarity(c.get("rarity", "")) in rarities
         and is_christmas_card(c) == christmas
         and str(c.get("anime", "")).lower().strip() not in locked
+        and not (christmas and pool and xm_card_pool(c) not in (pool, "both"))
     }
+    pool = pool_cards
     if not pool:
         return None, None
     cid = random.choice(list(pool))
@@ -1212,7 +1484,7 @@ async def _tot_guard(message: Message, date_key: str, cmd: str, done_text: str):
     user_id = str(uid_int)
     db = ensure_user(user_id, message.from_user.first_name, message.from_user.username)
     if not tot_enabled(db, user_id):
-        await message.reply(f"{XM_EMOJI} <code>/{cmd}</code> is turned off right now.", parse_mode=ParseMode.HTML)
+        await message.reply(f"{XM_EMOJI} <code>/{cmd}</code> is not available right now. The Christmas event is off.", parse_mode=ParseMode.HTML)
         return None
     user = db["users"][user_id]
     today = _today()
@@ -1264,7 +1536,7 @@ async def treat_cmd(message: Message):
     gid, tid = str(giver_tg.id), str(target.id)
     db = ensure_user(gid, giver_tg.first_name, giver_tg.username)
     if not tot_enabled(db, gid):
-        await message.reply("/cheer is turned off right now.", parse_mode=ParseMode.HTML)
+        await message.reply(f"{XM_EMOJI} <code>/cheer</code> is not available right now. The Christmas event is off.", parse_mode=ParseMode.HTML)
         return
     giver = db["users"][gid]
     now = time.time()
@@ -1406,7 +1678,7 @@ async def xmtk_cb(cq: CallbackQuery):
     db = ensure_user(owner, cq.from_user.first_name, cq.from_user.username)
     user = db["users"][owner]
     if not tot_enabled(db, owner):
-        await _safe_answer(cq, "/stocking is turned off right now.", show_alert=True)
+        await _safe_answer(cq, "/stocking is not available right now. The Christmas event is off.", show_alert=True)
         return
     game = user.get("xm_trick_game")
     if not isinstance(game, dict) or game.get("done"):
@@ -1592,7 +1864,7 @@ def _purchase(db: dict, user: dict, key: str):
     if kind == "shards":
         prize, name, rarity = f"+{value} Nexus Shards", f"{value} Nexus Shards", ""
     else:
-        card_id, card = _pick_card(db, value, christmas=(kind == "xmcard"))
+        card_id, card = _pick_card(db, value, christmas=(kind == "xmcard"), pool="store")
         if not card:
             return "That item is out of stock right now — you weren't charged.", None
         name, rarity = str(card.get("name", "Card")), format_rarity(card.get("rarity", ""))
@@ -1822,6 +2094,8 @@ QUESTS = {
     "trade":       ("Complete {t} trades",                             (2, 4),         1, 50),
     "versus_win":  ("Win {t} versus matches",                          (2, 4),         1, 50),
     "store_buy":   ("Buy {t} cards from the online or offline store",  (1, 3),         1, 40),
+    "match":       ("Play {t} Match games",                            (8, 10),        1, 50),
+    "spin":        ("Spin the Lucky Spin 1 time",                      (1, 1),         1, 40),
 }
 
 
@@ -2255,7 +2529,7 @@ def claim_login(db: dict, user: dict, uid=None):
         if day.get("card"):
             picks.append(_pick_card(db, day["card"], christmas=False))
         if day.get("xmcard"):
-            picks.append(_pick_card(db, day["xmcard"], christmas=True))
+            picks.append(_pick_card(db, day["xmcard"], christmas=True, pool="login"))
     if any(c is None for _cid, c in picks):
         return False, {"error": "That reward is out of stock right now. Try again later — your ads are kept."}
 

@@ -38,6 +38,21 @@ from config import (
     get_daily_minigame_rewards, DAILY_MINIGAME_REWARD_CAP
 )
 from fastapi import HTTPException
+
+
+# ── Christmas daily-quest hook (safe no-op if the Christmas module isn't loaded) ──
+def _xm_quest(user_id, key: str, amount: int = 1, db=None) -> None:
+    try:
+        import sys
+        mod = sys.modules.get("christmas") or sys.modules.get("Christmas")
+        if mod is None:
+            try:
+                import christmas as mod
+            except ImportError:
+                import Christmas as mod
+        mod.quest_progress(user_id, key, amount, db)
+    except Exception:
+        pass
 from pydantic import BaseModel
 from vlog import log_action   # /vlog activity log
 from deck import dlog, deck_api   # same FastAPI router the deck / chicken Mini Apps use   # same error-only log file (dlog.txt) the deck uses
@@ -367,6 +382,7 @@ def _scramble_settle(user_id: str, name: str, username, elapsed: float, earned: 
     except Exception as e:
         dlog.error(f"[scramble_vlog] {e}", exc_info=True)
     save_db()
+    _xm_quest(user_id, "scramble", 1, db)   # Christmas quest: play N Scramble games (counts solved rounds, chat + Mini App)
     return paid
 
 

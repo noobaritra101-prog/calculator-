@@ -45,6 +45,14 @@ from config import (
     get_daily_minigame_rewards, DAILY_MINIGAME_REWARD_CAP
 )
 from vlog import log_action   # /vlog activity log
+
+# Christmas 🎄 daily-quest hook (no-op if the event file is missing)
+try:
+    from christmas import quest_progress
+except Exception as _xm_err:
+    print(f"[quests] christmas.quest_progress unavailable: {_xm_err!r}")
+    def quest_progress(*_a, **_k):
+        return None
 from deck import dlog, deck_api   # same FastAPI router the deck / scramble Mini Apps use
 from scramble import (   # shared helpers: Telegram initData check, coloured buttons, avatars
     ScrWebReq, scramble_web_avatar, _scramble_web_user,
@@ -297,6 +305,7 @@ def _match_settle(user_id: str, name: str, username, elapsed: float, earned: int
     except Exception as e:
         dlog.error(f"[match_vlog] {e}", exc_info=True)
     save_db()
+    quest_progress(user_id, "match", db=db)   # Christmas quest: play N Match games (cleared rounds)
     return paid
 
 

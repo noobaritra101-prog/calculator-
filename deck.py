@@ -40,6 +40,14 @@ from config import (
 from handlers import smart_reply, smart_reply_photo, _check_action_cooldown
 from vlog import log_action
 
+# Christmas 🎄 daily-quest hook. christmas.py imports only from config, so this can't be circular.
+try:
+    from christmas import quest_progress
+except Exception as _xm_err:          # never let the event file break the core bot
+    print(f"[quests] christmas.quest_progress unavailable: {_xm_err!r}")
+    def quest_progress(*_a, **_k):
+        return None
+
 # ==========================================
 # ERROR-ONLY FILE LOGGER (dlog.txt / /dlog)
 # ==========================================
@@ -288,6 +296,7 @@ async def claim_ad_reward(user_id: str):
         "chat_title": "Adsgram Daily Reward"
     })
     save_db()
+    quest_progress(str(actual_key), "airdrop", db=db)
 
     display_rarity = format_rarity(card_data["rarity"])
     dm_caption = (
@@ -629,6 +638,7 @@ async def api_burn_card(req: BurnRequest):
             "chat_title": "Web App"
         })
         save_db()
+        quest_progress(str(actual_key), "burn", db=db)
 
         return {
             "success": True,
@@ -709,6 +719,7 @@ WEBAPP_LINKS = {
     "scramble": f"https://t.me/{BOT_USERNAME}/scramble",
     "match":    f"https://t.me/{BOT_USERNAME}/match",
     "stockmarket": f"https://t.me/{BOT_USERNAME}/stockmarket",
+    "christmas": f"https://t.me/{BOT_USERNAME}/christmas",
 }
 
 
@@ -725,6 +736,7 @@ async def all_webapps_cmd(message: Message):
          InlineKeyboardButton(text="🕵️ Scramble", url=L["scramble"])],
         [InlineKeyboardButton(text="🫯 Match", url=L["match"]),
          InlineKeyboardButton(text="💹 Stocks", url=L["stockmarket"])],
+        [InlineKeyboardButton(text="Christmas 🎄", url=L["christmas"])],
         [InlineKeyboardButton(text="Close", callback_data=f"webclose:{uid_int}", style=ButtonStyle.DANGER)],
     ])
     await smart_reply(
@@ -1780,6 +1792,7 @@ async def confirm_burn_cb(cq: CallbackQuery):
         "chat_id": cq.message.chat.id, "chat_title": cq.message.chat.title or "Private DM",
     })
     save_db()
+    quest_progress(str(actual_key), "burn", db=db)
 
     caption = (
         f"<b>「 🔥 CARD INCINERATED 」</b>\n"

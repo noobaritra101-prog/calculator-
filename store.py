@@ -23,6 +23,14 @@ from config import (
 )
 from vlog import log_action
 
+# Christmas 🎄 daily-quest hook. christmas.py imports only from config, so this can't be circular.
+try:
+    from christmas import quest_progress
+except Exception as _xm_err:          # never let the event file break the core bot
+    print(f"[quests] christmas.quest_progress unavailable: {_xm_err!r}")
+    def quest_progress(*_a, **_k):
+        return None
+
 # Reuses the SAME logger instance deck.py configures (Python's logging module
 # caches loggers by name globally), so store errors land in the same dlog.txt
 # and are retrievable via /dlog without any extra setup here.
@@ -788,6 +796,7 @@ async def buy_online_execute_cb(cq: CallbackQuery):
         _record_store_event(db, "online_buy", price, rarity, uid)
         save_db()
         await config.flush_db_now()
+        quest_progress(uid, "store_buy", db=db)
 
         log_action(db, uid, {
             "type": "store_buy_online",
@@ -1240,6 +1249,7 @@ async def _execute_offline_buy(cq: CallbackQuery, uid: str, lid: str):
         _record_store_event(db, "offline_sale", price, format_rarity(global_card["rarity"]), uid)
         save_db()
         await config.flush_db_now()
+        quest_progress(uid, "store_buy", db=db)
 
         buyer_name = await _resolve_user_label(db, uid, cq.from_user.first_name)
         seller_name = await _resolve_user_label(db, seller_id)
@@ -1721,6 +1731,7 @@ async def api_online_buy(req: OnlineBuyRequest):
             _record_store_event(db, "online_buy", price, rarity, req.user_id)
             save_db()
             await config.flush_db_now()
+            quest_progress(req.user_id, "store_buy", db=db)
 
             new_balance = spendable_shards(user_data)
             card_name = card_data["name"]
@@ -2014,6 +2025,7 @@ async def api_buy_offline(req: OfflineBuyRequest):
             _record_store_event(db, "offline_sale", price, format_rarity(global_card["rarity"]), req.user_id)
             save_db()
             await config.flush_db_now()
+            quest_progress(req.user_id, "store_buy", db=db)
 
             buyer_name = await _resolve_user_label(db, req.user_id, req.first_name)
             seller_name = await _resolve_user_label(db, seller_id)

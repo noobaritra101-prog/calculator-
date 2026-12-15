@@ -28,6 +28,22 @@ from config import (
     ensure_user, get_daily_minigame_rewards, DAILY_MINIGAME_REWARD_CAP
 )
 
+
+# ── Christmas daily-quest hook (safe no-op if the Christmas module isn't loaded) ──
+def _xm_quest(user_id, key: str, amount: int = 1, db=None) -> None:
+    try:
+        import sys
+        mod = sys.modules.get("christmas") or sys.modules.get("Christmas")
+        if mod is None:
+            try:
+                import christmas as mod
+            except ImportError:
+                import Christmas as mod
+        mod.quest_progress(user_id, key, amount, db)
+    except Exception:
+        pass
+
+
 # ==========================================
 # GUESS-THE-CARD MINIGAME SETTINGS
 # ==========================================
@@ -485,6 +501,7 @@ async def gcard_plain_guess_listener(message: Message):
         rec["best_time"] = time_taken
 
     save_db()
+    _xm_quest(user_id, "guess", 1, db)   # Christmas quest: correctly guess N cards
 
     if reward_amount > 0:
         reward_suffix = f" <b>({guess_label}: +{reward_amount} Shards)</b>"

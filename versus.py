@@ -27,6 +27,14 @@ from config import (
 from char_stats import get_char_stats, STAT_FIELDS
 from gcard import GCARD_REWARD_FULL, GCARD_REWARD_TYPO, GCARD_REWARD_HALF
 
+# Christmas 🎄 daily-quest hook. christmas.py imports only from config, so this can't be circular.
+try:
+    from christmas import quest_progress
+except Exception as _xm_err:          # never let the event file break the core bot
+    print(f"[quests] christmas.quest_progress unavailable: {_xm_err!r}")
+    def quest_progress(*_a, **_k):
+        return None
+
 # ==========================================
 # CONSTANTS
 # ==========================================
@@ -2006,6 +2014,12 @@ async def _finalize_battle(key: frozenset, chat_id: int, db: dict, msg_id: int):
         reward_msg = "\n\n<b>「 𝗩𝗘𝗥𝗦𝗨𝗦 𝗥𝗘𝗪𝗔𝗥𝗗𝗦 」</b>\n⚖️ Match ended in a draw! No rewards distributed."
 
     save_db()
+    for _qu in (uid_a, uid_b):
+        quest_progress(_qu, "versus_play", db=db)
+    if winner_uid:
+        quest_progress(winner_uid, "versus_win", db=db)
+        if reward_amount:
+            quest_progress(winner_uid, "shards", reward_amount, db=db)
 
     uid_key_a = _today_key(uid_a)
     uid_key_b = _today_key(uid_b)
