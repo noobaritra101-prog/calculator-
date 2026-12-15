@@ -11,7 +11,7 @@ What it adds
                                event == "christmas". Flex / inline captions get the
                                "This is a christmas (🎄) edition card !" line.
   • Login event              — ONE 7-night event, claimed in christmas.html by watching ads
-                               (Adsgram): night 1 = 1 ad -> 1,000 shards ... night 7 = 3 ads ->
+                               (Adsgram): night 1 = 1 ad -> 1,000 shards ... night 7 = 4 ads ->
                                random Christmas card + 3,000 shards (see LOGIN_EVENT).
                                Missed exactly ONE night? You can catch up: the next time you log in you
                                complete the missed night AND tonight together (ads of both nights).
@@ -129,7 +129,7 @@ LOGIN_EVENT = (
     {"ads": 2, "card": "Elite ⚓"},
     {"ads": 2, "shards": 2000},
     {"ads": 3, "card": "Divine ❄️"},
-    {"ads": 3, "shards": 3000, "xmcard": ("Divine ❄️",)},
+    {"ads": 4, "shards": 3000, "xmcard": ("Divine ❄️",)},
 )
 # Adsgram reward postback (create a rewarded block in the Adsgram dashboard and set its reward URL to):
 #   https://<your-worker>/api/christmas/ads/reward?userid=[userId]&secret=<XM_AD_SECRET>   (&key=... also works)
