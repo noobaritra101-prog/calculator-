@@ -85,7 +85,7 @@ from aiogram import BaseMiddleware, F
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
-    BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Message, WebAppInfo,
+    BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Message,
 )
 
 from config import (
@@ -134,9 +134,8 @@ LOGIN_EVENT = (
 # Adsgram reward postback (create a rewarded block in the Adsgram dashboard and set its reward URL to):
 #   https://<your-worker>/api/christmas/ads/reward?userid=[userId]&secret=<XM_AD_SECRET>   (&key=... also works)
 XM_AD_SECRET = "Q3U2TToRyQ5kr_EY1BPVkf8pXnEzzlEb"   # same secret as ADSGRAM_REWARD_SECRET in deck.py
-# Catch-up window: when this many event days (or fewer) are left, or the event is past night 7, a player can
-# watch the ads of ALL missed nights together and claim them in one go (no reset to night 1).
-LOGIN_CATCHUP_DAYS_LEFT = 2
+# Catch-up (see _catchup_open): once a player can no longer finish all nights at one night per day, they may
+# claim the missed nights one after another on the same day, in order. Progress is never reset to night 1.
 
 # /cheer (reply to a player, 3 uses per giver per 12h) and /stocking (2/day, 12h apart) — community (group chat) commands
 TOT_COMMUNITY_ONLY = True        # False = also allow them in private chats
@@ -354,23 +353,37 @@ def _is_admin(message: Message) -> bool:
 # ADMIN COMMANDS
 # ==========================================
 def _xm_status_text(db: dict) -> str:
+    """Grouped status card for /stxm. Bold only, no emojis."""
     st = _state(db)
     left = event_seconds_left(db)
     dn = event_day(db)
     if st.get("paused_at"):
         rem = max(0, int(st.get("ends_at", 0) - st["paused_at"]))
-        state = f"⏸ PAUSED — {_fmt_left(rem)} left when resumed"
+        state = f"PAUSED ({_fmt_left(rem)} left when resumed)"
     elif left:
-        state = f"▶️ ON — {_fmt_left(left)} left" + (f" (Day {dn[0]}/{dn[1]})" if dn else "")
+        state = f"ON ({_fmt_left(left)} left)" + (f" - Day {dn[0]}/{dn[1]}" if dn else "")
     else:
-        state = "⏹ OFF"
+        state = "OFF"
     pool = _christmas_pool(db)
     divines = sum(1 for c in pool.values() if format_rarity(c.get("rarity", "")) == ADVENT_REWARD_RARITY)
     sw = lambda k: "ON" if st.get(k, True) else "OFF"
     g_sw = "ON" if db.get("settings", {}).get("xm_games_on", True) else "OFF"
-    return (f"{XM_EMOJI} <b>Christmas event:</b> {state}\n"
-            f"🎅 <b>Login:</b> {sw('login_on')}  •  🕯 <b>Advent:</b> {sw('advent_on')}  •  🎂 <b>Cheer/Stocking:</b> {sw('tot_on')}  •  🎮 <b>Games:</b> {g_sw}\n"
-            f"<b>Christmas cards:</b> {len(pool)}  (Divine: {divines})")
+    lines = [
+        "「 CHRISTMAS EVENT 」", "━━━━━━━━━━━━━━━━━",
+        "[ EVENT ]",
+        f"Status : {state}",
+        "",
+        "[ FEATURES ]",
+        f"Login : {sw('login_on')}",
+        f"Advent : {sw('advent_on')}",
+        f"Cheer / Stocking : {sw('tot_on')}",
+        f"Games : {g_sw}",
+        "",
+        "[ CARDS ]",
+        f"Christmas cards : {len(pool)}",
+        f"Divine cards : {divines}",
+    ]
+    return "<b>" + "\n".join(lines) + "</b>"
 
 
 def _btn(text: str, style: str | None = None, **kw) -> InlineKeyboardButton:
@@ -455,7 +468,7 @@ def _home_row(owner: str) -> list:
 
 def _miniapp_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-        text=f"{XM_EMOJI} Open Christmas Mini App", url=XM_MINIAPP_LINK)]])
+        text="Open Christmas Mini App", url=XM_MINIAPP_LINK)]])
 
 
 def _start_text(days: int, last_day: str, login: bool, advent: bool) -> str:
@@ -469,20 +482,31 @@ def _start_text(days: int, last_day: str, login: bool, advent: bool) -> str:
     what = ("login + advent" if login and advent else "login only" if login else "advent only")
     tail = (f"Clear your daily quests to earn cakes: ~6 days for a Divine, ~7 days for a Christmas card.\n\n"
             if advent else "\n")
-    return (f"🎄 <b>Christmas event started</b> ({what})! <b>{days}</b> days — today is Day 1, "
+    return (f"<b>Christmas event started</b> ({what})! <b>{days}</b> days. Today is Day 1, "
             f"last day is <b>{last_day}</b> (UTC).\n"
             f"Players: " + ", ".join(live) + ".\n" + tail +
-            f"{XM_EMOJI} Mini app: {XM_MINIAPP_LINK}")
+            f"Mini app: {XM_MINIAPP_LINK}")
 
 
-_XM_USAGE = ("<b>Usage:</b>\n"
-             "<code>/stxm on [days]</code> — start login + advent\n"
-             "<code>/stxm login on|off [days]</code>\n"
-             "<code>/stxm advent on|off [days]</code>\n"
-             "<code>/stxm tot on|off</code> — /cheer + /stocking (only work while the event is running)\n"
-             "<code>/stxm fixlogin</code> — restore wiped login nights + forgive missed nights\n"
-             "<code>/stxm setlogin &lt;user_id&gt; &lt;nights&gt;</code> — set one player's login night\n"
-             "<code>/stxm pause</code> | <code>extend &lt;days&gt;</code> | <code>decrease [days]</code> | <code>status</code> | <code>off</code>")
+_XM_USAGE = (
+    "<b>「 /stxm CONTROLS 」\n"
+    "━━━━━━━━━━━━━━━━━\n"
+    "[ EVENT ]</b>\n"
+    "<code>/stxm on [days]</code> - start login + advent (resumes if paused)\n"
+    "<code>/stxm pause</code> - freeze the event, remaining time is kept\n"
+    "<code>/stxm off</code> - end the event now\n"
+    "<code>/stxm status</code> - show the current state\n\n"
+    "<b>[ DURATION ]</b>\n"
+    "<code>/stxm extend &lt;days&gt;</code> - add days\n"
+    "<code>/stxm decrease [days]</code> - remove days (default 1)\n\n"
+    "<b>[ FEATURES ]</b>\n"
+    "<code>/stxm login on|off [days]</code> - 7-night login event\n"
+    "<code>/stxm advent on|off [days]</code> - daily quests\n"
+    "<code>/stxm tot on|off</code> - /cheer + /stocking\n\n"
+    "<b>[ LOGIN REPAIR ]</b>\n"
+    "<code>/stxm fixlogin</code> - restore wiped nights, forgive missed nights\n"
+    "<code>/stxm setlogin &lt;user_id&gt; &lt;nights&gt;</code> - set one player's night"
+)
 
 
 def _fix_login_all(db: dict) -> tuple:
@@ -521,8 +545,12 @@ async def stxm_cmd(message: Message, command: CommandObject):
     db = load_db()
     st = _state(db)
 
+    if sub in ("help", "?"):
+        await message.reply(_XM_USAGE, parse_mode=ParseMode.HTML)
+        return
+
     if sub == "status":
-        await message.reply(f"{_xm_status_text(db)}\n\n{XM_EMOJI} Mini app: {XM_MINIAPP_LINK}\n"
+        await message.reply(f"{_xm_status_text(db)}\n\nMini app: {XM_MINIAPP_LINK}\n"
                             f"Leaderboard: /christmas_lbd",
                             reply_markup=_miniapp_kb(), parse_mode=ParseMode.HTML)
         return
@@ -543,7 +571,7 @@ async def stxm_cmd(message: Message, command: CommandObject):
             await message.reply("Usage: <code>/stxm extend &lt;days&gt;</code>", parse_mode=ParseMode.HTML)
             return
         _ok, msg = _ev_extend(db, n)
-        await message.reply(f"{msg}\n{_xm_status_text(db)}" if _ok else msg, parse_mode=ParseMode.HTML)
+        await message.reply(f"{msg}\n\n{_xm_status_text(db)}" if _ok else msg, parse_mode=ParseMode.HTML)
         return
 
     if sub in ("decrease", "decr", "reduce", "shorten"):
@@ -555,13 +583,13 @@ async def stxm_cmd(message: Message, command: CommandObject):
                 return
             n = int(parts[1])
         _ok, msg = _ev_decrease(db, n)
-        await message.reply(f"{msg}\n{_xm_status_text(db)}" if _ok else msg, parse_mode=ParseMode.HTML)
+        await message.reply(f"{msg}\n\n{_xm_status_text(db)}" if _ok else msg, parse_mode=ParseMode.HTML)
         return
 
     # ---- login repair ----
     if sub == "fixlogin":
         n_rest, n_resc = _fix_login_all(db)
-        await message.reply(f"🎅 <b>Login repaired.</b>\nRestored from snapshot: <b>{n_rest}</b>\n"
+        await message.reply(f"<b>Login repaired.</b>\nRestored from snapshot: <b>{n_rest}</b>\n"
                             f"Un-stuck (missed nights forgiven): <b>{n_resc}</b>", parse_mode=ParseMode.HTML)
         return
 
@@ -579,7 +607,7 @@ async def stxm_cmd(message: Message, command: CommandObject):
         u["xm_login"] = {"event": st.get("event_id", 0), "streak": nights, "last": yest}
         save_db()
         tail = "all nights completed." if nights >= len(LOGIN_EVENT) else "can claim tonight."
-        await message.reply(f"✅ User <code>{parts[1]}</code> set to <b>{nights}</b> night(s) — {tail}",
+        await message.reply(f"User <code>{parts[1]}</code> set to <b>{nights}</b> night(s) — {tail}",
                             parse_mode=ParseMode.HTML)
         return
 
@@ -591,7 +619,7 @@ async def stxm_cmd(message: Message, command: CommandObject):
             return
         st["tot_on"] = (sw == "on")
         save_db()
-        await message.reply(f"{'✅' if sw == 'on' else '⏹'} <b>/cheer + /stocking are now {sw.upper()}.</b>\n"
+        await message.reply(f"<b>/cheer + /stocking are now {sw.upper()}.</b>\n\n"
                             f"{_xm_status_text(db)}", parse_mode=ParseMode.HTML)
         return
 
@@ -602,16 +630,16 @@ async def stxm_cmd(message: Message, command: CommandObject):
             await message.reply(f"Usage: <code>/stxm {sub} on|off [days]</code>", parse_mode=ParseMode.HTML)
             return
         key = f"{sub}_on"
-        name = "🎅 Login event" if sub == "login" else "🕯 Advent (quests)"
+        name = "Login event" if sub == "login" else "Advent (quests)"
         running = bool(event_active(db) or st.get("paused_at"))
 
         if sw == "off":
             if not running:
-                await message.reply(f"{XM_EMOJI} The event isn't running, nothing to turn off.", parse_mode=ParseMode.HTML)
+                await message.reply("The event isn't running, nothing to turn off.", parse_mode=ParseMode.HTML)
                 return
             st[key] = False
             save_db()
-            await message.reply(f"⏹ <b>{name} is now OFF.</b> Players can't use it until you turn it on again.\n"
+            await message.reply(f"<b>{name} is now OFF.</b> Players can't use it until you turn it on again.\n\n"
                                 f"{_xm_status_text(db)}", parse_mode=ParseMode.HTML)
             return
 
@@ -624,11 +652,11 @@ async def stxm_cmd(message: Message, command: CommandObject):
             save_db()
             if sub == "advent":
                 assign_quests_all(db)
-            await message.reply(f"{msg}\n✅ <b>{name} is ON.</b>\n{_xm_status_text(db)}", parse_mode=ParseMode.HTML)
+            await message.reply(f"{msg}\n<b>{name} is ON.</b>\n\n{_xm_status_text(db)}", parse_mode=ParseMode.HTML)
             return
         if event_active(db):
             if st.get(key, True):
-                await message.reply(f"{name} is already ON.\n{_xm_status_text(db)}", parse_mode=ParseMode.HTML)
+                await message.reply(f"{name} is already ON.\n\n{_xm_status_text(db)}", parse_mode=ParseMode.HTML)
                 return
             if sub == "advent":
                 _mark_advent_start(db)
@@ -636,7 +664,7 @@ async def stxm_cmd(message: Message, command: CommandObject):
             save_db()
             if sub == "advent":
                 assign_quests_all(db)
-            await message.reply(f"✅ <b>{name} is now ON.</b>\n{_xm_status_text(db)}", parse_mode=ParseMode.HTML)
+            await message.reply(f"<b>{name} is now ON.</b>\n\n{_xm_status_text(db)}", parse_mode=ParseMode.HTML)
             return
         days = DEFAULT_EVENT_DAYS                                  # no event yet: start it with ONLY this part
         if len(parts) > 2 and parts[2].isdigit():
@@ -653,10 +681,10 @@ async def stxm_cmd(message: Message, command: CommandObject):
         if st.get("paused_at"):                                   # resume
             _ok, msg = _ev_resume(db)
             ensure_midnight_task()
-            await message.reply(f"{msg}\n{_xm_status_text(db)}", parse_mode=ParseMode.HTML)
+            await message.reply(f"{msg}\n\n{_xm_status_text(db)}", parse_mode=ParseMode.HTML)
             return
         if event_active(db):
-            await message.reply(f"{XM_EMOJI} Already running.\n{_xm_status_text(db)}", parse_mode=ParseMode.HTML)
+            await message.reply(f"Already running.\n\n{_xm_status_text(db)}", parse_mode=ParseMode.HTML)
             return
         days = DEFAULT_EVENT_DAYS
         if len(parts) > 1 and parts[1].isdigit():
@@ -1225,7 +1253,7 @@ async def xpool_input(message: Message):
     other = "store" if pool == "login" else "login"
     db = load_db()
     gc = db.get("global_cards", {})
-    done, notes, missing = [], [], []
+    done, notes, missing, seen = [], [], [], set()
     for token in _xpool_tokens(message.text):
         found = _xpool_resolve(gc, token)
         if not found:
@@ -1236,6 +1264,9 @@ async def xpool_input(message: Message):
             notes.append(f"“{_esc(token)}” matches {len(found)} cards — send the DB id instead: {ids}")
             continue
         cid, card = found[0]
+        if cid in seen:
+            continue
+        seen.add(cid)
         name = _esc(str(card.get("name", cid)))
         cur = xm_card_pool(card)
         if act == "add":
@@ -2738,6 +2769,7 @@ def _ev_start(db: dict, days: int, login: bool = True, advent: bool = True):
     st["start_date"] = day0.strftime("%Y-%m-%d")
     st["days"] = days
     st["login_on"], st["advent_on"] = bool(login), bool(advent)
+    st["tot_on"] = True                       # /cheer + /stocking start ON with every new event
     st["advent_offset"] = 0
     st["paused_total"] = 0
     st["ends_at"] = (day0 + timedelta(days=days)).timestamp()   # end of the last UTC day
@@ -2749,11 +2781,11 @@ def _ev_start(db: dict, days: int, login: bool = True, advent: bool = True):
 def _ev_pause(db: dict):
     st = _state(db)
     if not st.get("active"):
-        return False, f"{XM_EMOJI} The event isn't running, nothing to pause."
+        return False, "The event isn't running, nothing to pause."
     st["active"] = False
     st["paused_at"] = time.time()
     save_db()
-    return True, ("⏸ <b>Event paused.</b> Quests, cakes and the store are frozen and the remaining time is kept.\n"
+    return True, ("<b>Event paused.</b> Quests, cakes and the store are frozen and the remaining time is kept.\n"
                   "Use <code>/stxm on</code> to resume.")
 
 
@@ -2766,7 +2798,7 @@ def _ev_resume(db: dict):
     st["paused_total"] = st.get("paused_total", 0) + dur
     st["active"] = True
     save_db()
-    return True, "▶️ <b>Event resumed.</b>"
+    return True, "<b>Event resumed.</b>"
 
 
 def _ev_stop(db: dict):
@@ -2774,7 +2806,7 @@ def _ev_stop(db: dict):
     st["active"] = False
     st.pop("paused_at", None)
     save_db()
-    return True, "⏹ Christmas event ended."
+    return True, "<b>Christmas event ended.</b>"
 
 
 def _ev_extend(db: dict, n: int):
@@ -2785,7 +2817,7 @@ def _ev_extend(db: dict, n: int):
     st["ends_at"] = st.get("ends_at", time.time()) + n * 86400
     st["days"] = int(st.get("days", 0) or 0) + n
     save_db()
-    return True, f"➕ Event extended by <b>{n}</b> day(s)."
+    return True, f"Event extended by <b>{n}</b> day(s)."
 
 
 def _ev_decrease(db: dict, n: int):
@@ -2799,12 +2831,12 @@ def _ev_decrease(db: dict, n: int):
     ref = paused or time.time()                                  # paused: time is frozen at the pause moment
     new_end = st.get("ends_at", ref) - n * 86400
     if total - n < 1 or new_end <= ref:
-        return False, ("⚠️ Can't remove that many days — the event would end right away.\n"
+        return False, ("Can't remove that many days — the event would end right away.\n"
                        "Use <code>/stxm off</code> to end it now.")
     st["ends_at"] = new_end
     st["days"] = total - n
     save_db()
-    return True, f"➖ Event shortened by <b>{n}</b> day(s)."
+    return True, f"Event shortened by <b>{n}</b> day(s)."
 
 
 # ==========================================
@@ -2892,7 +2924,7 @@ def get_router(prefix: str = "/christmas"):
     @router.get("/ads/reward")
     async def ad_reward(userid: int = 0, secret: str = "", key: str = ""):
         """Adsgram reward postback: counts one confirmed ad toward tonight's login reward."""
-        if XM_AD_SECRET and not hmac.compare_digest(secret or key, XM_AD_SECRET):
+        if XM_AD_SECRET and not hmac.compare_digest((secret or key).encode(), XM_AD_SECRET.encode()):
             raise HTTPException(403, "Bad secret.")
         db = load_db()
         user = db.get("users", {}).get(str(userid))
@@ -3353,19 +3385,8 @@ async def _cq_guard(cq: CallbackQuery, owner: str | None = None):
     return db, db["users"][str(u.id)], str(u.id)
 
 
-async def _edit(cq: CallbackQuery, text: str, kb: InlineKeyboardMarkup | None = None) -> None:
-    try:
-        await cq.message.edit_text(text, parse_mode=HTML, reply_markup=kb)
-    except Exception:
-        pass
-
-
 def _tag(u) -> str:
     return _mention(u)
-
-
-def _name_of(user: dict, fallback: str = "Player") -> str:
-    return _esc(str(user.get("first_name") or user.get("username") or fallback))
 
 
 async def _dm_only(message: Message, cmd: str) -> bool:
