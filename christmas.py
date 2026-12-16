@@ -154,6 +154,14 @@ TRICK_DAILY_USES = 2             # /stocking: games per UTC day
 TRICK_INTERVAL_HOURS = 12        # /stocking: wait between two games
 COLLECTOR_BONUS = 100            # one-time bonus cakes for collecting every treat type at least once
 
+# HIDDEN daily earning target (never shown to players). Quests are always paid in full; every other cake source
+# (carols, snowball, search, chimney, cookies, snowman, stocking, fireplace, treats) shares what is left of a
+# per-player, per-UTC-day ceiling of DAY_EARN_MAX (fixed, no random roll). Once it is used up, game rewards turn into
+# Nexus Shards at OVERFLOW_SHARDS_PER_CAKE (same rate as the store exchange, so there is no arbitrage). 0 = pay nothing.
+DAY_EARN_MAX = 350               # most cakes a player can earn per UTC day (quests + games)
+DAY_EXTRA_FLOOR = 15             # games always keep at least this many cakes of room, even after a max quest roll
+OVERFLOW_SHARDS_PER_CAKE = 5
+
 # Mini App (christmas.html)
 XM_WEBAPP_URL = ""               # https URL where christmas.html is hosted (optional)
 XM_MINIAPP_LINK = "https://t.me/Animenx_bot/Christmas"   # direct Mini App link (works in groups and private chats)
@@ -1311,7 +1319,7 @@ XM_USER_KEYS = (
     "xm_quests", "xm_advent", "xm_login", "xm_login_ads", "xm_bought",
     "xm_treat_day", "xm_treat_to", "xm_treat_recv", "xm_treat_given", "xm_treat_got",
     "xm_trick_date", "xm_trick_count", "xm_trick_wins", "xm_trick_game", "xm_trick_day", "xm_trick_last", "xm_ads_total", "xm_ads_day",
-    "xg",
+    "xm_day", "xg",
 )
 
 
@@ -1344,6 +1352,7 @@ def roll_candy_bag(user: dict) -> tuple:
         user["xm_collector"] = True
         bonus = COLLECTOR_BONUS
     add_candies(user, direct + bonus)
+    _day_rec(user)["x"] += sum(v for _e, _n, v in pieces) + bonus     # treats use up today's room (never blocked)
     return pieces, direct, bonus
 
 
@@ -1444,6 +1453,52 @@ def add_candies(user: dict, n: int) -> None:
     n = int(n)
     user["xm_candies_earned"] = _earned_of(user) + max(0, n)   # read BEFORE the balance changes
     user["xm_candies"] = candies_of(user) + n
+
+
+def _quest_day_total(user: dict) -> int:
+    """Cakes today's quest set can pay in total (rewards + all-done bonus). 0 if the player has no quests today."""
+    q = user.get("xm_quests")
+    if not isinstance(q, dict) or q.get("date") != _today():
+        return 0
+    return sum(int(i.get("r", 0) or 0) for i in q.get("items", [])) + ALL_DONE_BONUS
+
+
+def _day_rec(user: dict) -> dict:
+    rec = user.get("xm_day")
+    if not isinstance(rec, dict) or rec.get("d") != _today():
+        rec = {"d": _today(), "x": 0}
+        user["xm_day"] = rec
+    return rec
+
+
+def game_room(user: dict) -> int:
+    """Cakes the player can still earn from NON-quest sources today (quests keep their own share reserved)."""
+    rec = _day_rec(user)
+    allowed = max(DAY_EXTRA_FLOOR, DAY_EARN_MAX - _quest_day_total(user))
+    return max(0, allowed - int(rec["x"]))
+
+
+def game_pay(user: dict, n: int) -> tuple:
+    """Pay `n` cakes from a game. Returns (cakes_paid, shards_paid); what does not fit today's room becomes shards."""
+    n = max(0, int(n))
+    take = min(n, game_room(user))
+    if take:
+        add_candies(user, take)
+        _day_rec(user)["x"] += take
+    over = n - take
+    sh = over * OVERFLOW_SHARDS_PER_CAKE
+    if sh:
+        _add_shards(user, sh)
+    return take, sh
+
+
+def _gtxt(c: int, sh: int) -> str:
+    parts = []
+    if c:
+        parts.append(f"+{c} {CANDY}")
+    if sh:
+        parts.append(f"+{sh:,} 💠")
+    return "  &  ".join(parts) or "nothing"
 
 
 def award_seize_candies(db: dict, user: dict, global_card: dict) -> int:
@@ -1743,11 +1798,11 @@ async def xmtk_cb(cq: CallbackQuery):
                   f"[ SHARDS ] : {int(user.get('nexus_shards', 0) or 0):,} 💠")
         quote, toast = random.choice(TRICK_WIN_LINES), f"+{game['shards']} shards!"
     elif kind == "c":
-        add_candies(user, int(game["candy"]))
+        c, sh = game_pay(user, int(game["candy"]))
         user["xm_trick_wins"] = int(user.get("xm_trick_wins", 0) or 0) + 1
-        result = (f"[ REWARD ] : + {game['candy']} Rare Cake {CANDY}\n"
+        result = (f"[ REWARD ] : {_gtxt(c, sh)} Rare Cake\n"
                   f"[ CAKES ] : {candies_of(user):,} {CANDY}")
-        quote, toast = "A rare cake, tucked at the bottom of the stocking.", f"+{game['candy']} rare cake!"
+        quote, toast = "A rare cake, tucked at the bottom of the stocking.", f"{_gtxt(c, sh).replace('  &  ', ' ')} rare cake!"
     else:
         result = "[ REWARD ] : None. A lump of coal 🪨 was hiding here."
         quote, toast = random.choice(TRICK_LOSE_LINES), "Coal! Nothing this time."
@@ -3540,9 +3595,9 @@ async def snowball_cmd(message: Message):
             body = f"{_tag(a)} hit {_tag(b)} and snatched 1 {CANDY}!"
             reward = f"+1 {CANDY} for {_tag(a)}  (-1 {CANDY} {_tag(b)})"
         else:
-            add_candies(ua, 1)
+            c, sh = game_pay(ua, 1)
             body = f"{_tag(a)} hit {_tag(b)}! {_tag(b)} had no cake, so {_tag(a)} claimed the snow gift."
-            reward = f"+1 {CANDY} for {_tag(a)}"
+            reward = f"{_gtxt(c, sh)} for {_tag(a)}"
         xg = _xg(ua)
         xg["snow_hits"] = int(xg.get("snow_hits", 0)) + 1
     elif outcome == "crit":
@@ -3550,30 +3605,29 @@ async def snowball_cmd(message: Message):
         take = min(2, candies_of(ub))
         if take > 0:
             add_candies(ub, -take)
-        add_candies(ua, 2)
+            add_candies(ua, take)
+        c, sh = game_pay(ua, 2 - take) if take < 2 else (0, 0)
         if take == 2:
             body = f"{_tag(a)}'s giant snowball knocked 2 {CANDY} right off {_tag(b)}!"
-            reward = f"+2 {CANDY} for {_tag(a)}  (-2 {CANDY} {_tag(b)})"
         elif take == 1:
-            body = f"{_tag(a)} snatched 1 {CANDY} from {_tag(b)} plus 1 {CANDY} bonus from the snow!"
-            reward = f"+2 {CANDY} for {_tag(a)}  (-1 {CANDY} {_tag(b)})"
+            body = f"{_tag(a)} snatched 1 {CANDY} from {_tag(b)} plus a bonus from the snow!"
         else:
             body = f"{_tag(a)} crushed {_tag(b)} with a giant snowball! {_tag(b)} had no cake, so {_tag(a)} got a snow bonus."
-            reward = f"+2 {CANDY} for {_tag(a)}"
+        reward = f"{_gtxt(take + c, sh)} for {_tag(a)}" + (f"  (-{take} {CANDY} {_tag(b)})" if take else "")
         xg = _xg(ua)
         xg["snow_hits"] = int(xg.get("snow_hits", 0)) + 1
     elif outcome == "truce":
         title = "☃️ Snow Truce!"
-        add_candies(ua, 1)
-        add_candies(ub, 1)
+        ca, sa = game_pay(ua, 1)
+        cb, sb = game_pay(ub, 1)
         body = f"The snowball split mid-air — {_tag(a)} and {_tag(b)} both caught a treat!"
-        reward = f"+1 {CANDY} for {_tag(a)}  &  +1 {CANDY} for {_tag(b)}"
+        reward = f"{_gtxt(ca, sa)} for {_tag(a)}  &  {_gtxt(cb, sb)} for {_tag(b)}"
     elif outcome == "golden":
         title = "✨ Golden Snowball!"
-        add_candies(ua, 3)
+        c, sh = game_pay(ua, 3)
         _add_shards(ua, 50)
         body = f"{_tag(a)} landed a rare golden shot on {_tag(b)}!"
-        reward = f"+3 {CANDY}  &  +50 💠 for {_tag(a)}"
+        reward = f"{_gtxt(c, sh + 50)} for {_tag(a)}"
         xg = _xg(ua)
         xg["snow_hits"] = int(xg.get("snow_hits", 0)) + 1
     elif outcome == "backfire":
@@ -3584,14 +3638,14 @@ async def snowball_cmd(message: Message):
             body = f"{_tag(a)} slipped on ice and dropped 1 {CANDY} straight to {_tag(b)}!"
             reward = f"+1 {CANDY} for {_tag(b)}  (-1 {CANDY} {_tag(a)})"
         else:
-            add_candies(ub, 1)
-            body = f"{_tag(a)} slipped on ice, and {_tag(b)} found 1 {CANDY} in the snow!"
-            reward = f"+1 {CANDY} for {_tag(b)}"
+            c, sh = game_pay(ub, 1)
+            body = f"{_tag(a)} slipped on ice, and {_tag(b)} found a treat in the snow!"
+            reward = f"{_gtxt(c, sh)} for {_tag(b)}"
     else:
         title = "💨 Missed!"
-        add_candies(ub, 1)
-        body = f"{_tag(a)}'s snowball flew wide — {_tag(b)} found 1 {CANDY} in the snow!"
-        reward = f"+1 {CANDY} for {_tag(b)}"
+        c, sh = game_pay(ub, 1)
+        body = f"{_tag(a)}'s snowball flew wide — {_tag(b)} found a treat in the snow!"
+        reward = f"{_gtxt(c, sh)} for {_tag(b)}"
 
     drop = _drop_snowman_item(ua) + _drop_random_treat(ua)
     save_db()
@@ -3702,13 +3756,14 @@ async def carol_answer(message: Message):
     place = len(st["winners"])
     db = ensure_user(uid, message.from_user.first_name, message.from_user.username)
     user = db["users"][uid]
-    add_candies(user, CAROL_REWARDS[place])
-    st["winners"][uid] = CAROL_REWARDS[place]
+    c, sh = game_pay(user, CAROL_REWARDS[place])
+    paid = _gtxt(c, sh)
+    st["winners"][uid] = paid
     st["names"][uid] = message.from_user.first_name or "Player"
     drop = _drop_snowman_item(user)
     save_db()
     medal = ("🥇", "🥈", "🥉")[place]
-    await message.reply(f"{medal} <b>+{CAROL_REWARDS[place]} {CANDY}</b>" + drop, parse_mode=HTML)
+    await message.reply(f"{medal} <b>{paid}</b>" + drop, parse_mode=HTML)
     if len(st["winners"]) >= len(CAROL_REWARDS):
         await _carol_close(message.chat.id)
 
@@ -3724,7 +3779,7 @@ async def _carol_close(cid: int) -> None:
         return
     _CAROL_LAST[cid] = time.time()
     if st["winners"]:
-        res = "\n".join(f"{('🥇', '🥈', '🥉')[i]} {_esc(st['names'][u])} — +{c} {CANDY}"
+        res = "\n".join(f"{('🥇', '🥈', '🥉')[i]} {_esc(st['names'][u])} — {c}"
                         for i, (u, c) in enumerate(st["winners"].items()))
     else:
         res = "Nobody sang along. 🔇"
@@ -3795,6 +3850,7 @@ def _grant_random_treat(user: dict) -> tuple:
         user["xm_collector"] = True
         bonus = COLLECTOR_BONUS
         add_candies(user, bonus)
+    _day_rec(user)["x"] += _candy_value(e) + bonus
     return e, _reward_name(e, 1), bonus
 
 
@@ -4040,9 +4096,9 @@ async def snowman_cb(cq: CallbackQuery):
             toast = f"Found {item_name}!"
         elif outcome == "cake":
             cakes = random.randint(*SNOWMAN_SEARCH_CAKES)
-            add_candies(user, cakes)
-            note = f"You dug up +{cakes} {CANDY} buried in the snow!"
-            toast = f"+{cakes} cakes!"
+            c, sh = game_pay(user, cakes)
+            note = f"You dug up {_gtxt(c, sh)} buried in the snow!"
+            toast = _gtxt(c, sh).replace("  &  ", " ")
         elif outcome == "shards":
             lo, hi = SNOWMAN_SEARCH_SHARDS
             shards = random.randint(lo // 50, hi // 50) * 50
@@ -4082,13 +4138,13 @@ async def snowman_cb(cq: CallbackQuery):
             return
         piece = SNOWMAN_PARTS[n]
         sm["n"] = n + 1
-        add_candies(user, SNOWMAN_EQUIP_CANDIES)
-        note = f"Equipped {piece}! (+{SNOWMAN_EQUIP_CANDIES} {CANDY})"
+        c, sh = game_pay(user, SNOWMAN_EQUIP_CANDIES)
+        note = f"Equipped {piece}! ({_gtxt(c, sh)})"
         if sm["n"] >= total:
-            add_candies(user, SNOWMAN_DONE_CANDIES)
+            c2, sh2 = game_pay(user, SNOWMAN_DONE_CANDIES)
             _add_shards(user, SNOWMAN_DONE_SHARDS)
             sm["built"] = int(sm.get("built", 0) or 0) + 1
-            note += f"\n\n🎉 Full Snowman Complete!\n+{SNOWMAN_DONE_CANDIES} {CANDY}  &  +{SNOWMAN_DONE_SHARDS} 💠"
+            note += f"\n\n🎉 Full Snowman Complete!\n{_gtxt(c2, sh2 + SNOWMAN_DONE_SHARDS)}"
         save_db()
         await _safe_answer(cq, f"Equipped {piece}!")
         await _swap_card(cq, _snowman_image(sm["n"]), _snowman_text(user, sm, note), _snowman_kb(owner, user, sm))
@@ -4281,9 +4337,12 @@ async def cookies_cb(cq: CallbackQuery):
         elif now <= ck["ready"] + grace:
             golden = (now - ck["ready"]) <= COOKIE_GOLDEN_SECS
             total_pay = pay + (COOKIE_GOLDEN_BONUS if golden else 0)
-            add_candies(user, total_pay)
+            add_candies(user, cost)                                  # the dough cost always comes back
+            c, over_sh = game_pay(user, total_pay - cost)            # only the profit is limited
+            total_pay = cost + c
             if shards:
                 _add_shards(user, shards)
+            shards += over_sh
             drop = _drop_snowman_item(user) + (_drop_random_treat(user) if secs == 120 else "")
             save_db()
             await _safe_answer(cq, "Golden batch! ✨" if golden else "Perfect! 🍪")
@@ -4504,9 +4563,9 @@ async def fireplace_cb(cq: CallbackQuery):
             await _safe_answer(cq, "The fire is out for today.", show_alert=True)
             return
         if random.random() < FIRE_WIN_CHANCE:
-            add_candies(user, bet)
+            c, sh = game_pay(user, bet)
             title = "✨ The fire flared up!"
-            body = f"Your {bet} {CANDY} came back doubled (+{bet} {CANDY})."
+            body = f"Your {bet} {CANDY} came back doubled ({_gtxt(c, sh)})."
         else:
             add_candies(user, -bet)
             title = "💨 Burned to ash."
@@ -4726,12 +4785,15 @@ async def chimney_cb(cq: CallbackQuery):
     run["house"] += 1
     if run["house"] >= CHIMNEY_HOUSES:
         _xg(user).pop("chim_live", None)
-        if run["total"] > 0:
-            add_candies(user, run["total"])
-        bonus_shards = 0
-        if run["total"] >= CHIMNEY_BONUS_AT:
+        pot = run["total"]
+        c = sh = 0
+        if pot > 0:
+            c, sh = game_pay(user, pot)
+        bonus_shards = sh
+        if pot >= CHIMNEY_BONUS_AT:
             _add_shards(user, CHIMNEY_BONUS_SHARDS)
-            bonus_shards = CHIMNEY_BONUS_SHARDS
+            bonus_shards += CHIMNEY_BONUS_SHARDS
+        run["total"] = c
         drop = _drop_snowman_item(user) + _drop_random_treat(user)
         save_db()
         await _safe_answer(cq)
