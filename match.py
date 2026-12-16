@@ -306,6 +306,8 @@ def _match_settle(user_id: str, name: str, username, elapsed: float, earned: int
         dlog.error(f"[match_vlog] {e}", exc_info=True)
     save_db()
     quest_progress(user_id, "match", db=db)   # Christmas quest: play N Match games (cleared rounds)
+    if paid > 0:
+        quest_progress(user_id, "shards", paid, db=db)   # Christmas quest: earn N shards
     return paid
 
 

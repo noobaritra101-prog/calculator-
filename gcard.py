@@ -502,6 +502,8 @@ async def gcard_plain_guess_listener(message: Message):
 
     save_db()
     _xm_quest(user_id, "guess", 1, db)   # Christmas quest: correctly guess N cards
+    if reward_amount > 0:
+        _xm_quest(user_id, "shards", reward_amount, db)   # Christmas quest: earn N shards
 
     if reward_amount > 0:
         reward_suffix = f" <b>({guess_label}: +{reward_amount} Shards)</b>"

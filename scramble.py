@@ -383,6 +383,8 @@ def _scramble_settle(user_id: str, name: str, username, elapsed: float, earned: 
         dlog.error(f"[scramble_vlog] {e}", exc_info=True)
     save_db()
     _xm_quest(user_id, "scramble", 1, db)   # Christmas quest: play N Scramble games (counts solved rounds, chat + Mini App)
+    if paid > 0:
+        _xm_quest(user_id, "shards", paid, db)   # Christmas quest: earn N shards
     return paid
 
 
