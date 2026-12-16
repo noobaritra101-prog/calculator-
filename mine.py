@@ -454,6 +454,8 @@ async def api_reveal_tile(req: RevealTileReq):
             global_stats = db.setdefault("mines_global", {})
             global_stats["total_won"] = global_stats.get("total_won", 0) + net_profit_round
             save_db()
+            if net_profit_round > 0:   # Christmas quest: earn N shards (profit only, so re-staking can't farm it)
+                _xm_quest(uid, "shards", net_profit_round, db)
 
             log_action(db, uid, {
                 "type": "mines_win",
@@ -518,6 +520,8 @@ async def api_cashout(req: CashoutReq):
         global_stats = db.setdefault("mines_global", {})
         global_stats["total_won"] = global_stats.get("total_won", 0) + net_profit_round
         save_db()
+        if net_profit_round > 0:   # Christmas quest: earn N shards (profit only, so re-staking can't farm it)
+            _xm_quest(uid, "shards", net_profit_round, db)
 
         log_action(db, uid, {
             "type": "mines_win",
@@ -735,6 +739,8 @@ async def mines_tile_cb(cq: CallbackQuery):
             global_stats["total_won"] = global_stats.get("total_won", 0) + net_profit_round
 
             save_db()
+            if net_profit_round > 0:   # Christmas quest: earn N shards (profit only, so re-staking can't farm it)
+                _xm_quest(owner_id, "shards", net_profit_round, db)
 
             log_action(db, owner_id, {
                 "type": "mines_win",
@@ -807,6 +813,8 @@ async def mines_cashout_cb(cq: CallbackQuery):
         global_stats["total_won"] = global_stats.get("total_won", 0) + net_profit_round
 
         save_db()
+        if net_profit_round > 0:   # Christmas quest: earn N shards (profit only, so re-staking can't farm it)
+            _xm_quest(owner_id, "shards", net_profit_round, db)
 
         log_action(db, owner_id, {
             "type": "mines_win",
