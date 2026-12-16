@@ -85,7 +85,8 @@ from aiogram import BaseMiddleware, F
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
-    BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Message,
+    BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InlineQueryResultPhoto,
+    InputMediaPhoto, Message,
 )
 
 from config import (
@@ -2343,7 +2344,7 @@ def _advent_text(db: dict, user: dict, uid_int) -> str:
 def _advent_kb(user: dict, owner: str, home: bool = False) -> InlineKeyboardMarkup:
     q = _roll_quests(user)
     rows = [[_btn(f"Open {XM_EMOJI} App", "primary", url=XM_MINIAPP_LINK)]]
-    if any(not _it_claimed(i) for i in q["items"]):               # hidden once every reward is claimed
+    if any(i["done"] and not _it_claimed(i) for i in q["items"]):  # only when a finished quest is waiting to be claimed
         rows.append([_btn("Claim Reward", "success", callback_data=f"xmq_reward_{owner}")])
     if _bonus_ready(q):
         rows.append([_btn("Claim Bonus", "success", callback_data=f"xmq_bonus_{owner}")])
@@ -3397,10 +3398,32 @@ async def _dm_only(message: Message, cmd: str) -> bool:
         uname = (await bot.me()).username or "Animenx_bot"
     except Exception:
         uname = "Animenx_bot"
-    kb = InlineKeyboardMarkup(inline_keyboard=[[_btn("ho ho here 🦌", "success", url=f"https://t.me/{uname}")]])
+    # Deep-link: /start xm_<cmd> in DM runs this same command (see xm_start_dispatch + handlers.start_cmd).
+    kb = InlineKeyboardMarkup(inline_keyboard=[[_btn("ho ho here 🦌", "success", url=f"https://t.me/{uname}?start=xm_{cmd}")]])
     await message.reply(f"<b>This {XM_EMOJI} Xmas command can only be used in DM!!\n\n~ ho ho</b>",
                         reply_markup=kb, parse_mode=HTML)
     return False
+
+
+# ==========================================
+# /start xm_<cmd>  deep-link  (called from handlers.start_cmd)
+# ==========================================
+async def xm_start_dispatch(message: Message, arg: str) -> bool:
+    """Run a Christmas command in DM from /start xm_<cmd>. True = handled (caller returns)."""
+    cmd = (arg or "").lower()
+    if cmd.startswith("xm_"):
+        cmd = cmd[3:]
+    table = {
+        "christmas": christmas_cmd, "xmlogin": xmlogin_cmd, "advent": advent_cmd,
+        "cakes": candies_cmd, "xmstore": xmstore_cmd, "xmlbd": christmas_lbd_cmd,
+        "snowman": snowman_cmd, "cookies": cookies_cmd,
+        "fireplace": fireplace_cmd, "chimney": chimney_cmd,
+    }
+    fn = table.get(cmd)
+    if not fn:
+        return False
+    await fn(message)
+    return True
 
 
 # ==========================================
@@ -3834,13 +3857,63 @@ def _snowman_kb(owner: str, user: dict, sm: dict) -> InlineKeyboardMarkup:
     if n >= total:
         rows.append([_btn("Start New Snowman", "success", callback_data=f"xgs_{owner}_new")])
         rows.append([_btn("Decorations", "primary", callback_data=f"xgs_{owner}_bag")])
-        return InlineKeyboardMarkup(inline_keyboard=rows)
-    if n in sm["bag"]:
-        rows.append([_btn(f"Equip {SNOWMAN_PARTS[n]}", "success", callback_data=f"xgs_{owner}_equip")])
-    if len(sm["bag"]) < total:
-        rows.append([_btn("Search Snow", "primary", callback_data=f"xgs_{owner}_search")])
-    rows.append([_btn("Decorations", "primary", callback_data=f"xgs_{owner}_bag")])
+    else:
+        if n in sm["bag"]:
+            rows.append([_btn(f"Equip {SNOWMAN_PARTS[n]}", "success", callback_data=f"xgs_{owner}_equip")])
+        if len(sm["bag"]) < total:
+            rows.append([_btn("Search Snow", "primary", callback_data=f"xgs_{owner}_search")])
+        rows.append([_btn("Decorations", "primary", callback_data=f"xgs_{owner}_bag")])
+    # Opens Telegram's chat picker, then runs the inline query "snowman" (see snowman_inline).
+    rows.append([_btn("Flex Snowman ⛄", "danger", switch_inline_query="snowman")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def snowman_inline(inline_query) -> None:
+    """Inline mode: '@bot snowman' -> shows the user's own snowman as a card they can send to any chat."""
+    u = inline_query.from_user
+    if is_ghost_banned(u.id) or is_shadow_banned(u.id):
+        return
+    uid = str(u.id)
+    db = ensure_user(uid, u.first_name, u.username)
+    user = db["users"][uid]
+    sm = _snowman_state(user)
+    n, total = sm["n"], len(SNOWMAN_PARTS)
+    try:
+        uname = (await bot.me()).username or "Animenx_bot"
+    except Exception:
+        uname = "Animenx_bot"
+    if n >= total:
+        status = "Snowman COMPLETE! ⛄✨"
+    elif n == 0:
+        status = "Just started building..."
+    else:
+        status = f"Building: next up {SNOWMAN_PARTS[n]}"
+    lines = [
+        f"「 ⛄ {_esc(u.first_name or 'Player')}'S SNOWMAN 」",
+        "━━━━━━━━━━━━━━━━━",
+        "",
+        f"{_snowman_bar(n)}   {n} / {total}",
+        "",
+        f"[ STATUS ] : {status}",
+        f"[ EQUIPPED ] : {', '.join(SNOWMAN_PARTS[:n]) if n else 'Nothing yet'}",
+        f"[ FINISHED ] : {sm.get('built', 0)}",
+    ]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        _btn("Build yours ⛄", "success", url=f"https://t.me/{uname}?start=xm_snowman")
+    ]])
+    img = _snowman_image(n)
+    result = InlineQueryResultPhoto(
+        id=f"xmsm_{uid}_{n}_{sm.get('built', 0)}",
+        photo_url=img, thumbnail_url=img,
+        title="⛄ Flex your snowman",
+        description=f"{n} / {total} decorations" + (f" • {sm.get('built', 0)} finished" if sm.get("built") else ""),
+        caption="<b>" + "\n".join(lines) + "</b>",
+        parse_mode=HTML, reply_markup=kb,
+    )
+    try:
+        await inline_query.answer([result], cache_time=5, is_personal=True)
+    except Exception as e:
+        print(f"[xmas inline] {e!r}")
 
 
 def _snowman_search_text(user: dict, sm: dict, note: str = "") -> str:

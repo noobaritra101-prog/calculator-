@@ -2504,6 +2504,15 @@ async def inline_query_handler(inline_query: InlineQuery):
     target_user_id = str(inline_query.from_user.id)
     query          = ""
 
+    # Christmas: "@bot snowman" -> flex card of the user's own snowman
+    if query_raw.lower() == "snowman":
+        try:
+            from christmas import snowman_inline
+            await snowman_inline(inline_query)
+            return
+        except Exception as e:
+            print(f"[INLINE] snowman flex failed: {e!r}")
+
     if query_raw.lower().startswith("card_user."):
         rest  = query_raw[len("card_user."):]
         parts = rest.split(maxsplit=1)
@@ -2821,6 +2830,17 @@ async def start_cmd(message: Message, command: CommandObject):
         from mines import webmine_cmd
         await webmine_cmd(message)
         return
+
+    # ── Christmas deep-link handler ──────────────────────────────────────────
+    # Reached via the "ho ho here" button Xmas DM-only commands show in groups:
+    # t.me/<bot>?start=xm_<command>  (also works for /start xm_christmas).
+    if command.args and command.args.startswith("xm_"):
+        try:
+            from christmas import xm_start_dispatch
+            if await xm_start_dispatch(message, command.args):
+                return
+        except Exception as e:
+            print(f"[start] xmas deep-link failed: {e!r}")
 
     # ── Referral deep-link handler ──────────────────────────────────────────
     if command.args and command.args.startswith("ref_"):
