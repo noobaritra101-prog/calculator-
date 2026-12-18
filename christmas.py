@@ -110,7 +110,7 @@ CANDY = "🎂"
 #   🎂 Cake is the MAIN currency: the store only spends 🎂. A 🎂 piece is worth exactly 1 🎂 and goes straight to the balance.
 #   🍭🍫🍪🥛🧁 are collectible items kept in the player's treat bag; they can be converted to 🎂 at /cakes.
 #   Turning 🎂 into Nexus Shards is only possible in the store (/xmstore exchange item).
-# Average piece ~ 6 🎂 once converted, so a /cheer bag (1-2 pieces) is worth ~7 🎂 (quests add ~260/day).
+# Average piece ~ 6 🎂 once converted, so a /cheer bag (1-2 pieces) is worth ~7 🎂 (quests add ~207/day, games fill the rest of the 350 cap).
 CANDY_TYPES = [
     ("🎂", "Cake",        1, 40),
     ("🍭", "Candy Cane",  6, 25),
@@ -161,20 +161,29 @@ COLLECTOR_BONUS = 100            # one-time bonus cakes for collecting every tre
 DAY_EARN_MAX = 350               # most cakes a player can earn per UTC day (quests + games)
 DAY_EXTRA_FLOOR = 15             # games always keep at least this many cakes of room, even after a max quest roll
 OVERFLOW_SHARDS_PER_CAKE = 5
+# Smart pacing: game payouts are scaled so a player who plays through the day lands ON the cap at the end of the
+# UTC day instead of burning it in the first hour (or ending far below it). Ahead of schedule -> smaller payouts,
+# behind schedule -> bigger payouts (never above the remaining room, so the cap is never broken).
+PACE_START_SHARE = 0.25          # share of the game budget that counts as "on schedule" from 00:00 UTC (no early penalty)
+PACE_FULL_AT = 0.92              # fraction of the UTC day at which the on-schedule share reaches 100% (~22:00 UTC)
+PACE_MIN_MULT = 0.60             # lowest payout multiplier (far ahead of schedule)
+PACE_MAX_MULT = 1.25             # highest payout multiplier (far behind schedule)
+PACE_AHEAD_SLOPE = 0.80          # how hard payouts shrink per 100% ahead of schedule
+PACE_BEHIND_SLOPE = 0.50         # how much payouts grow per 100% behind schedule
 
 # Mini App (christmas.html)
 XM_WEBAPP_URL = ""               # https URL where christmas.html is hosted (optional)
 XM_MINIAPP_LINK = "https://t.me/Animenx_bot/Christmas"   # direct Mini App link (works in groups and private chats)
 XM_REQUIRE_INITDATA = True       # verify Telegram initData on every web API call
 
-# Pricing is tuned to the quest income.
+# Pricing is tuned to the 350/day cap (quests ~207 + games ~143).
 # Store: key -> (label, price in cakes, per-user limit, kind, value)
 #   kind: "shards" | "card" (value = rarity or None) | "xmcard" (value = rarity tuple)
 STORE_ITEMS = {
     "sh500":  ("💠 500 Nexus Shards (exchange)",      100,  5, "shards", 500),                 # cakes -> shards
     "elite":  ("⚓ Random Elite Card",                 450,  3, "card",   "Elite ⚓"),          # unlocked-series, non-Christmas only
-    "divine": ("❄️ Random Divine Card",               1800,  1, "card",   "Divine ❄️"),         # non-Christmas; ~6 full quest days
-    "xmcard": ("🎁 Mystery Christmas Card (🎄)",      2100,  1, "xmcard", ("Divine ❄️",)),     # ~7 full quest days; max 1; always last
+    "divine": ("❄️ Random Divine Card",               1800,  1, "card",   "Divine ❄️"),         # non-Christmas; ~5 full cap days (350/day)
+    "xmcard": ("🎁 Mystery Christmas Card (🎄)",      2100,  1, "xmcard", ("Divine ❄️",)),     # ~6 full cap days (350/day); max 1; always last
 }
 # Items that stay locked until the player has enough advent days (see /advent).
 STORE_REQ_ADVENT_DAYS = {}
@@ -1471,16 +1480,42 @@ def _day_rec(user: dict) -> dict:
     return rec
 
 
+def game_budget(user: dict) -> int:
+    """Cakes the NON-quest sources may pay today. Quests keep their own share: 350 - (today's quest total).
+    Rolls the quest set first, so a player who has none yet can never get the quests' share as extra game room."""
+    _roll_quests(user)
+    return max(DAY_EXTRA_FLOOR, DAY_EARN_MAX - _quest_day_total(user))
+
+
 def game_room(user: dict) -> int:
-    """Cakes the player can still earn from NON-quest sources today (quests keep their own share reserved)."""
-    rec = _day_rec(user)
-    allowed = max(DAY_EXTRA_FLOOR, DAY_EARN_MAX - _quest_day_total(user))
-    return max(0, allowed - int(rec["x"]))
+    """Cakes the player can still earn from NON-quest sources today."""
+    return max(0, game_budget(user) - int(_day_rec(user)["x"]))
+
+
+def pace_mult(user: dict) -> float:
+    """Payout multiplier from how far the player is ahead / behind the day's schedule (1.0 = on schedule)."""
+    budget = game_budget(user)
+    if budget <= 0:
+        return 1.0
+    frac_day = (time.time() % 86400) / 86400
+    sched = max(PACE_START_SHARE, min(1.0, frac_day / PACE_FULL_AT))
+    spent = int(_day_rec(user)["x"]) / budget
+    gap = spent - sched                       # > 0 ahead of schedule, < 0 behind
+    if gap > 0:
+        m = 1 - PACE_AHEAD_SLOPE * gap
+    else:
+        m = 1 + PACE_BEHIND_SLOPE * (-gap)
+    return max(PACE_MIN_MULT, min(PACE_MAX_MULT, m))
 
 
 def game_pay(user: dict, n: int) -> tuple:
-    """Pay `n` cakes from a game. Returns (cakes_paid, shards_paid); what does not fit today's room becomes shards."""
+    """Pay `n` cakes from a game (scaled by pace_mult). Returns (cakes_paid, shards_paid);
+    what does not fit today's room becomes shards."""
     n = max(0, int(n))
+    if n:
+        x = n * pace_mult(user)
+        n = int(x) + (1 if random.random() < x - int(x) else 0)   # unbiased rounding
+        n = max(1, n)
     take = min(n, game_room(user))
     if take:
         add_candies(user, take)
@@ -2156,7 +2191,7 @@ async def xmok_cb(cq: CallbackQuery):
 # DAILY QUESTS (/advent)
 # ==========================================
 DAILY_QUEST_COUNT = 5            # quests handed out per player per UTC day
-ALL_DONE_BONUS = 50              # extra cakes for finishing every quest of the day
+ALL_DONE_BONUS = 40              # extra cakes for finishing every quest of the day
 QUEST_NOTIFY = True              # DM the player when a quest completes (best effort)
 
 # Advent = the event-long goal. An "advent day" counts when the player finishes at least
@@ -2168,21 +2203,21 @@ ADVENT_REWARD_RARITY = "Divine ❄️"             # the Christmas Divine sold i
 
 # key -> (text, (min, max) target, step, cake reward)
 QUESTS = {
-    "shards":      ("Earn {t} shards",                                 (1000, 2000), 100, 60),
-    "versus_play": ("Play {t} versus matches",                         (4, 6),         1, 40),
-    "guess":       ("Correctly guess {t} cards",                       (10, 20),       1, 50),
-    "scramble":    ("Play {t} Scramble games",                         (10, 20),       1, 50),
-    "seize":       ("Seize {t} cards",                                 (2, 4),         1, 30),
-    "mines":       ("Play {t} Mines games",                            (2, 5),         1, 30),
-    "airdrop":     ("Claim your airdrop",                              (1, 1),         1, 40),
-    "roll":        ("Use /roll {t} times",                             (11, 15),       1, 40),
-    "throw":       ("Use /throw {t} times",                            (12, 18),       1, 40),
-    "burn":        ("Burn {t} cards",                                  (2, 5),         1, 30),
-    "trade":       ("Complete {t} trades",                             (2, 4),         1, 50),
-    "versus_win":  ("Win {t} versus matches",                          (2, 4),         1, 50),
-    "store_buy":   ("Buy {t} cards from the online or offline store",  (1, 3),         1, 40),
-    "match":       ("Play {t} Match games",                            (8, 10),        1, 50),
-    "spin":        ("Spin the Lucky Spin 1 time",                      (1, 1),         1, 40),
+    "shards":      ("Earn {t} shards",                                 (1000, 2000), 100, 45),
+    "versus_play": ("Play {t} versus matches",                         (4, 6),         1, 32),
+    "guess":       ("Correctly guess {t} cards",                       (10, 20),       1, 40),
+    "scramble":    ("Play {t} Scramble games",                         (10, 20),       1, 40),
+    "seize":       ("Seize {t} cards",                                 (2, 4),         1, 25),
+    "mines":       ("Play {t} Mines games",                            (2, 5),         1, 25),
+    "airdrop":     ("Claim your airdrop",                              (1, 1),         1, 30),
+    "roll":        ("Use /roll {t} times",                             (11, 15),       1, 32),
+    "throw":       ("Use /throw {t} times",                            (12, 18),       1, 32),
+    "burn":        ("Burn {t} cards",                                  (2, 5),         1, 25),
+    "trade":       ("Complete {t} trades",                             (2, 4),         1, 40),
+    "versus_win":  ("Win {t} versus matches",                          (2, 4),         1, 40),
+    "store_buy":   ("Buy {t} cards from the online or offline store",  (1, 3),         1, 32),
+    "match":       ("Play {t} Match games",                            (8, 10),        1, 40),
+    "spin":        ("Spin the Lucky Spin 1 time",                      (1, 1),         1, 30),
 }
 
 
@@ -2691,7 +2726,7 @@ async def xmlogin_cmd(message: Message):
 # ==========================================
 # LEADERBOARD: /christmas_lbd (with the event image)
 # ==========================================
-XM_LBD_IMAGE = ""   # TODO: paste your Christmas image URL (empty = text only)
+XM_LBD_IMAGE = "https://i.postimg.cc/J7PWFJYz/file-00000000165c8246adc2ca22d7b5f644.png"
 LBD_TOP = 10                     # rows shown per board
 _lbd_file_id = None              # Telegram file_id cached after the first successful upload
 
@@ -2708,7 +2743,7 @@ def _ro_login_nights(eid, u: dict) -> int:
 
 # key -> (title, value fn(event_id, user), unit)
 LBD_BOARDS = {
-    "candies": (f"{CANDY} Top Cakes",          lambda eid, u: _earned_of(u),                          CANDY),
+    "candies": (f"{CANDY} Top Cakes",          lambda eid, u: candies_of(u),                          CANDY),
     "given":   ("💝 Most Treats Given",        lambda eid, u: int(u.get("xm_treat_given", 0) or 0),   "treats"),
     "got":     ("🎁 Most Treats Received",     lambda eid, u: int(u.get("xm_treat_got", 0) or 0),     "treats"),
     "advent":  ("🕯 Advent Days",              _ro_advent_days,                                       "days"),
@@ -2756,7 +2791,7 @@ def _lbd_caption(db: dict, key: str, viewer_id: str) -> str:
     elif pos >= LBD_TOP:
         lines.append(f"…\n<b>#{pos + 1}</b> You — <b>{rows[pos][1]:,}</b> {unit}")
     if key == "candies":
-        lines.append(f"\n<i>Ranked by cakes earned all event (spending in the store doesn't lower your rank).</i>")
+        lines.append(f"\n<i>Ranked by the cakes each player holds right now (spending in the store lowers your count).</i>")
     return "\n".join(lines)
 
 
@@ -2764,11 +2799,13 @@ LBD_BTN_NAMES = {"candies": "Cakes", "given": "Given", "got": "Received", "adven
 
 
 def _lbd_kb(current: str, owner: str) -> InlineKeyboardMarkup:
-    """3 rows, short names, no emojis. The open board is green, the others blue."""
-    btns = [_btn(LBD_BTN_NAMES.get(k, k.title()), "success" if k == current else "primary",
+    """Board tabs in 3 rows, short names, no emojis. The open board is blue (primary), the others default.
+    A red Close button sits on the last row."""
+    btns = [_btn(LBD_BTN_NAMES.get(k, k.title()), "primary" if k == current else None,
                  callback_data=f"xmlb_{k}_{owner}")
             for k in LBD_BOARDS]
-    return InlineKeyboardMarkup(inline_keyboard=[btns[0:2], btns[2:4], btns[4:]])
+    return InlineKeyboardMarkup(inline_keyboard=[btns[0:2], btns[2:4], btns[4:],
+                                                 [_btn("Close", "danger", callback_data=f"xmlbc_{owner}")]])
 
 
 @main_router.message(Command("christmas_lbd", "xmlbd"))
@@ -2791,6 +2828,22 @@ async def christmas_lbd_cmd(message: Message):
             if src == _lbd_file_id:
                 _lbd_file_id = None
     await message.reply(cap, reply_markup=kb, parse_mode=ParseMode.HTML)   # image unavailable: text only
+
+
+@main_router.callback_query(F.data.startswith("xmlbc_"))
+async def xmlb_close_cb(cq: CallbackQuery):
+    owner = cq.data.split("_", 1)[1]
+    if str(cq.from_user.id) != owner:
+        await _safe_answer(cq, "Open your own board with /christmas_lbd.", show_alert=True)
+        return
+    try:
+        await cq.message.delete()
+    except Exception:
+        try:
+            await cq.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+    await _safe_answer(cq)
 
 
 @main_router.callback_query(F.data.startswith("xmlb_"))
