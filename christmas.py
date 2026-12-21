@@ -132,6 +132,11 @@ LOGIN_EVENT = (
     {"ads": 3, "card": "Divine ❄️"},
     {"ads": 4, "shards": 3000, "xmcard": ("Divine ❄️",)},
 )
+# The night(s) that pay a Christmas card (xmcard) can only be claimed on this UTC date (year, month, day).
+# LOGIN_XMCARD_ONLY_ON_DAY = True  -> claimable ONLY on that day (a player who is not on that night by then loses it)
+#                            False -> claimable from that day onward
+LOGIN_XMCARD_DATE = (2026, 12, 25)
+LOGIN_XMCARD_ONLY_ON_DAY = True
 # Adsgram reward postback (create a rewarded block in the Adsgram dashboard and set its reward URL to):
 #   https://<your-worker>/api/christmas/ads/reward?userid=[userId]&secret=<XM_AD_SECRET>   (&key=... also works)
 XM_AD_SECRET = "Q3U2TToRyQ5kr_EY1BPVkf8pXnEzzlEb"   # same secret as ADSGRAM_REWARD_SECRET in deck.py
@@ -183,7 +188,7 @@ STORE_ITEMS = {
     "sh500":  ("💠 500 Nexus Shards (exchange)",      100,  5, "shards", 500),                 # cakes -> shards
     "elite":  ("⚓ Random Elite Card",                 450,  3, "card",   "Elite ⚓"),          # unlocked-series, non-Christmas only
     "divine": ("❄️ Random Divine Card",               1800,  1, "card",   "Divine ❄️"),         # non-Christmas; ~5 full cap days (350/day)
-    "xmcard": ("🎁 Mystery Christmas Card (🎄)",      2100,  1, "xmcard", ("Divine ❄️",)),     # ~6 full cap days (350/day); max 1; always last
+    "xmcard": ("🎁 Mystery Christmas Card (🎄)",      2800,  1, "xmcard", ("Divine ❄️",)),     # ~8 full cap days (350/day); max 1; always last
 }
 # Items that stay locked until the player has enough advent days (see /advent).
 STORE_REQ_ADVENT_DAYS = {}
@@ -1943,7 +1948,7 @@ def _store_text(db: dict, user: dict, note: str = "") -> str:
             status = "Locked"
         else:
             status = f"{have}/{limit} bought"
-        lines += [f"<b>[ {n}. {_store_name(key)} ]</b>", f"Price : {price:,} {CANDY}  |  {status}"]
+        lines += [f"<b>[ {n}. {_store_name(key)} ]</b>", f"Price : {'????' if date_gate else format(price, ',')} {CANDY}  |  {status}"]
         if date_gate and have < limit:
             lines.append(date_gate)
         lines.append("")
@@ -2544,6 +2549,22 @@ def _afford(streak: int, seen: int) -> tuple:
     return k, cost
 
 
+def _xm_night_gate(night_idx: int):
+    """Reason text if LOGIN_EVENT[night_idx] pays a Christmas card and today is not its allowed date, else None."""
+    if night_idx >= len(LOGIN_EVENT) or not LOGIN_EVENT[night_idx].get("xmcard") or not LOGIN_XMCARD_DATE:
+        return None
+    y, m, d = LOGIN_XMCARD_DATE
+    day = datetime(y, m, d, tzinfo=timezone.utc).date()
+    today = datetime.now(timezone.utc).date()
+    ok = (today == day) if LOGIN_XMCARD_ONLY_ON_DAY else (today >= day)
+    if ok:
+        return None
+    label = f"{day.day} {day.strftime('%B')}"
+    if today > day:
+        return f"The Christmas card night could only be claimed on {label}."
+    return f"The Christmas card night can only be claimed on {label}."
+
+
 def _login_view(db: dict, user: dict):
     """(nights claimed in the current run, can claim tonight?, streak just broke?, catch-up?)
     catch-up = exactly ONE night was missed: tonight completes the missed night AND tonight together."""
@@ -2551,11 +2572,13 @@ def _login_view(db: dict, user: dict):
     today, last, streak = _today(), h.get("last"), int(h.get("streak", 0))
     if streak >= len(LOGIN_EVENT):
         return streak, False, False, False      # finished all nights: nothing more to claim or watch this event
+    if _xm_night_gate(streak):
+        return streak, False, False, False      # next night pays the Christmas card and it is not its date yet
     if _catchup_open(db, user):
         return streak, True, False, False       # catch-up window: keep progress, claim missed nights together
     broken = catchup = False
     if last and last != today:
-        if streak > 0 and _gap(last, today) == 2 and streak + 1 < len(LOGIN_EVENT):
+        if streak > 0 and _gap(last, today) == 2 and streak + 1 < len(LOGIN_EVENT) and not _xm_night_gate(streak + 1):
             catchup = True                      # missed one night: claim it together with tonight
         # missed more than one night: progress is kept (no reset), claim tonight's night as normal
     return streak, last != today, broken, catchup
@@ -2627,6 +2650,9 @@ def claim_login(db: dict, user: dict, uid=None):
     if login_completed(db, user):
         return False, {"error": "You already completed all 7 nights. Nothing more to claim!"}
     streak, can, _broken, catchup = _login_view(db, user)
+    gate = _xm_night_gate(streak)
+    if gate:
+        return False, {"error": gate}
     if not can:
         return False, {"error": "Already claimed tonight — come back after 00:00 UTC."}
     seen = _ads_today(user)
@@ -2644,6 +2670,9 @@ def claim_login(db: dict, user: dict, uid=None):
         used = need = _ads_needed(streak, catchup)
         if seen < need:
             return False, {"error": f"Watch {need} ad(s) first ({seen}/{need})."}
+
+    if any(_xm_night_gate(streak + i) for i in range(len(nights))):
+        return False, {"error": _xm_night_gate(streak) or "That night can't be claimed today."}
 
     # Pick the cards BEFORE granting anything, so an empty pool never costs the player.
     picks = []
@@ -2697,6 +2726,8 @@ def _login_text(db: dict, user: dict) -> str:
         lines.append(f"[Ads]: {min(_ads_today(user), need)}/{need} watched")
         if bulk:
             lines.append("The event is ending: claim the missed nights one by one, in order.")
+    if streak < total and _xm_night_gate(streak):
+        lines += ["", f"[Locked]: {_xm_night_gate(streak)}"]
     if broken:
         lines += ["", "You missed a night, so the event restarted at night 1."]
     return "<b>" + "\n".join(lines) + "</b>"
@@ -2985,13 +3016,14 @@ def _web_view(db: dict, user: dict, uid=None) -> dict:
         "features": {"login": lon, "quest": hon},
         "login": {"streak": streak, "completed": streak >= len(LOGIN_EVENT), "can_claim": bool(can and lon), "broken": broken, "catchup": bool(catchup),
                   "ads_needed": need, "bulk": bulk, "claimable": claimable,
+                  "locked": _xm_night_gate(streak) if streak < len(LOGIN_EVENT) else None,
                   "ads_watched": min(_ads_today(user), need) if (can and lon) else 0},
         "quests": {"items": [{"k": i["k"], "text": QUESTS[i["k"]][0].format(t=i["t"]), "t": i["t"],
                               "p": i["p"], "r": i["r"], "done": i["done"], "claimed": _it_claimed(i)} for i in q["items"]] if q else [],
                    "bonus": bool(q and q["bonus"]), "bonus_ready": bool(q and _bonus_ready(q)),
                    "bonus_amount": ALL_DONE_BONUS},
         "quest": {"days": len(h["days"]), "required": ADVENT_DAYS_REQUIRED, "today": bool(q and q["date"] in h["days"])},
-        "store": [{"key": k, "price": v[1], "limit": v[2], "bought": bought.get(k, 0),
+        "store": [{"key": k, "price": "????" if _store_date_gate(user, k) else v[1], "limit": v[2], "bought": bought.get(k, 0),
                    "locked": _store_gate(db, user, k)} for k, v in STORE_ITEMS.items()],
     }
 
