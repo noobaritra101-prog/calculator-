@@ -188,7 +188,7 @@ STORE_ITEMS = {
     "sh500":  ("💠 500 Nexus Shards (exchange)",      100,  5, "shards", 500),                 # cakes -> shards
     "elite":  ("⚓ Random Elite Card",                 450,  3, "card",   "Elite ⚓"),          # unlocked-series, non-Christmas only
     "divine": ("❄️ Random Divine Card",               1800,  1, "card",   "Divine ❄️"),         # non-Christmas; ~5 full cap days (350/day)
-    "xmcard": ("🎁 Mystery Christmas Card (🎄)",      2800,  1, "xmcard", ("Divine ❄️",)),     # ~8 full cap days (350/day); max 1; always last
+    "xmcard": ("🎁 Mystery Christmas Card (🎄)",      2500,  1, "xmcard", ("Divine ❄️",)),     # ~8 full cap days (350/day); max 1; always last
 }
 # Items that stay locked until the player has enough advent days (see /advent).
 STORE_REQ_ADVENT_DAYS = {}
@@ -3128,8 +3128,8 @@ XM_CODE = "CHRISTMAS"
 XM_CODE_MAX_CLAIMS = 4000                          # first 4,000 users
 XM_CODE_START = (2026, 12, 25)                     # claimable from 25 December 2026, 00:00 UTC
 XM_CODE_SHARDS = 800                               # fixed Nexus Shards
-XM_CODE_CANDY_RANGE = (150, 200)                   # random cakes 🎂 (rolled per player, inclusive)
-XM_CODE_TREATS = 5                                 # random treat pieces (go to the treat bag, convert at /cakes)
+XM_CODE_CANDY_RANGE = (300, 400)                   # random cakes 🎂 (rolled per player, inclusive)
+XM_CODE_TREATS = 10                                # random treat pieces (go to the treat bag, convert at /cakes)
 XM_CODE_TREAT_WEIGHTS = {"🍭": 50, "🍫": 30, "🍪": 20, "🥛": 10, "🧁": 2}   # relative weights per piece (sum 112)
 XM_CODE_CHANNEL = "@animenx_news"                  # same join gate as the normal /redeem
 XM_CODE_CHANNEL_LINK = "https://t.me/animenx_news"
