@@ -100,7 +100,6 @@ import gcard
 import scramble  # /scramble puzzle minigame
 import match  # /match card-matching minigame
 import tree 
-import christmas  # Christmas event: commands register on main_router, mini app API below
 
 from handlers import trigger_drop, spin_api  # spin_api = Lucky Spin routes
 from market import market_engine_loop
@@ -378,9 +377,6 @@ async def lifespan(app: FastAPI):
     dp.callback_query.outer_middleware(GlobalGuardMiddleware())
     dp.include_router(main_router)
 
-    # Christmas event: daily quest assignment at 00:00 UTC (also started by its router startup hook)
-    christmas.ensure_midnight_task()
-
     # Start Background Microtasks
     logger.info("Starting background persistence cycles...")
     create_logged_task(periodic_save(), name="periodic_save")
@@ -458,7 +454,6 @@ app.include_router(store_api)  # <--- MOUNT STORE API ROUTER
 app.include_router(market_api)  # <--- MOUNT STOCK MARKET API ROUTER (/api/market)
 app.include_router(versus_router)  # <--- MOUNT VERSUS WEB APP ROUTER
 app.include_router(ranking_link_api)  # <--- MOUNT RANKING-BOT LINK (withdraw credits)
-app.include_router(christmas.get_router(), prefix="/api")  # <--- MOUNT CHRISTMAS MINI APP API (/api/christmas/*)
 
 
 @app.get("/")

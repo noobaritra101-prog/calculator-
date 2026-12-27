@@ -40,14 +40,6 @@ from config import (
 from handlers import smart_reply, smart_reply_photo, _check_action_cooldown
 from vlog import log_action
 
-# Christmas 🎄 daily-quest hook. christmas.py imports only from config, so this can't be circular.
-try:
-    from christmas import quest_progress
-except Exception as _xm_err:          # never let the event file break the core bot
-    print(f"[quests] christmas.quest_progress unavailable: {_xm_err!r}")
-    def quest_progress(*_a, **_k):
-        return None
-
 # ==========================================
 # ERROR-ONLY FILE LOGGER (dlog.txt / /dlog)
 # ==========================================
@@ -296,7 +288,6 @@ async def claim_ad_reward(user_id: str):
         "chat_title": "Adsgram Daily Reward"
     })
     save_db()
-    quest_progress(str(actual_key), "airdrop", db=db)
 
     display_rarity = format_rarity(card_data["rarity"])
     dm_caption = (
@@ -638,7 +629,6 @@ async def api_burn_card(req: BurnRequest):
             "chat_title": "Web App"
         })
         save_db()
-        quest_progress(str(actual_key), "burn", db=db)
 
         return {
             "success": True,
@@ -719,7 +709,6 @@ WEBAPP_LINKS = {
     "scramble": f"https://t.me/{BOT_USERNAME}/scramble",
     "match":    f"https://t.me/{BOT_USERNAME}/match",
     "stockmarket": f"https://t.me/{BOT_USERNAME}/stockmarket",
-    "christmas": f"https://t.me/{BOT_USERNAME}/christmas",
 }
 
 
@@ -736,7 +725,6 @@ async def all_webapps_cmd(message: Message):
          InlineKeyboardButton(text="🕵️ Scramble", url=L["scramble"])],
         [InlineKeyboardButton(text="🫯 Match", url=L["match"]),
          InlineKeyboardButton(text="💹 Stocks", url=L["stockmarket"])],
-        [InlineKeyboardButton(text="Christmas 🎄", url=L["christmas"])],
         [InlineKeyboardButton(text="Close", callback_data=f"webclose:{uid_int}", style=ButtonStyle.DANGER)],
     ])
     await smart_reply(
@@ -925,6 +913,95 @@ async def top_diwali_cb(cq: CallbackQuery):
                                           parse_mode=ParseMode.HTML)
         else:
             await cq.message.edit_text(caption, reply_markup=_dw_top_kb(int(owner)),
+                                       parse_mode=ParseMode.HTML)
+        await cq.answer("Refreshed")
+    except TelegramBadRequest:
+        await cq.answer("Already up to date")
+
+
+# ==========================================
+# /topxmas — top 10 Christmas card holders
+# ==========================================
+XM_TOP_IMAGE = "https://i.postimg.cc/L5k85xnn/IMG-20261227-203905.jpg"
+
+
+def _is_xmas_card(card: dict) -> bool:
+    return card.get("event") == "christmas" or "🎄" in str(card.get("name", ""))
+
+
+def _xm_top_caption(viewer_id: int = 0) -> str:
+    db = load_db()
+    xm_ids = {cid for cid, c in (db.get("global_cards", {}) or {}).items() if _is_xmas_card(c)}
+    rows = []
+    for uid, u in (db.get("users", {}) or {}).items():
+        if not isinstance(u, dict):
+            continue
+        total = unique = 0
+        for cid, cd in (u.get("cards", {}) or {}).items():
+            if cid in xm_ids:
+                amt = int((cd or {}).get("amount", 0) or 0)
+                if amt > 0:
+                    total += amt
+                    unique += 1
+        if total > 0:
+            rows.append((total, unique, str(u.get("name") or "Unknown"), str(uid)))
+    rows.sort(key=lambda r: (-r[0], -r[1], r[2].lower()))
+    head = "<b>「 🎄 TOP 10 CHRISTMAS HOLDERS 」</b>\n━━━━━━━━━━━━━━━━━\n"
+    if not rows:
+        return head + "No one holds a Christmas card yet."
+    lines = []
+    for i, (total, unique, name, _uid) in enumerate(rows[:10], 1):
+        lines.append(f"<b>{i}.</b> {_html_mod.escape(name)} — <b>{total}</b> cards ({unique} unique)")
+    mine = next(((i, r) for i, r in enumerate(rows, 1) if r[3] == str(viewer_id)), None)
+    if mine:
+        your = f"<b>Your rank:</b> #{mine[0]} of {len(rows)} — <b>{mine[1][0]}</b> cards ({mine[1][1]} unique)"
+    else:
+        your = "<b>Your rank:</b> not ranked yet (you hold no Christmas card)"
+    return (head + "\n".join(lines) +
+            f"\n━━━━━━━━━━━━━━━━━\n{your}\n<i>Christmas cards in total: {len(xm_ids)}</i>")
+
+
+def _xm_top_kb(owner_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Refresh", callback_data=f"xmtop_refresh:{owner_id}"),
+        InlineKeyboardButton(text="Close", callback_data=f"xmtop_close:{owner_id}", style=ButtonStyle.DANGER),
+    ]])
+
+
+@main_router.message(Command("topxmas"))
+async def top_xmas_cmd(message: Message):
+    uid_int = message.from_user.id
+    if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
+    caption = _xm_top_caption(uid_int)
+    kb = _xm_top_kb(uid_int)
+    try:
+        await smart_reply_photo(message, photo=XM_TOP_IMAGE, caption=caption,
+                                reply_markup=kb, parse_mode=ParseMode.HTML)
+    except Exception:
+        # image could not be fetched by Telegram -> still show the list
+        await smart_reply(message, caption, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+@main_router.callback_query(F.data.startswith("xmtop_"))
+async def top_xmas_cb(cq: CallbackQuery):
+    action, _, owner = cq.data[len("xmtop_"):].partition(":")
+    if cq.from_user.id != int(owner or 0) and cq.from_user.id not in ADMIN_IDS:
+        await cq.answer("This list belongs to someone else. Use /topxmas.", show_alert=True)
+        return
+    if action == "close":
+        try:
+            await cq.message.delete()
+        except Exception:
+            pass
+        await cq.answer()
+        return
+    caption = _xm_top_caption(int(owner))
+    try:
+        if cq.message.photo:
+            await cq.message.edit_caption(caption=caption, reply_markup=_xm_top_kb(int(owner)),
+                                          parse_mode=ParseMode.HTML)
+        else:
+            await cq.message.edit_text(caption, reply_markup=_xm_top_kb(int(owner)),
                                        parse_mode=ParseMode.HTML)
         await cq.answer("Refreshed")
     except TelegramBadRequest:
@@ -1792,7 +1869,6 @@ async def confirm_burn_cb(cq: CallbackQuery):
         "chat_id": cq.message.chat.id, "chat_title": cq.message.chat.title or "Private DM",
     })
     save_db()
-    quest_progress(str(actual_key), "burn", db=db)
 
     caption = (
         f"<b>「 🔥 CARD INCINERATED 」</b>\n"

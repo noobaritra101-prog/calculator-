@@ -36,14 +36,6 @@ from config import (
 )
 from vlog import log_action
 
-# Christmas 🎄 daily-quest hook. christmas.py imports only from config, so this can't be circular.
-try:
-    from christmas import quest_progress
-except Exception as _xm_err:          # never let the event file break the core bot
-    print(f"[quests] christmas.quest_progress unavailable: {_xm_err!r}")
-    def quest_progress(*_a, **_k):
-        return None
-
 # Top-level import (not deferred) so its @main_router commands
 # (/ab, /rb, /lbanner, /set_default, /mybanners) register as soon as
 # banners.py loads at startup — not only after the first /profile call.
@@ -342,7 +334,6 @@ async def daily_reward_cmd(message: Message):
         user["nexus_shards"]  = user.get("nexus_shards", 0) + DAILY_BASE_REWARD
         user["daily_bio_for"] = 0
         save_db()
-        quest_progress(user_id, "shards", DAILY_BASE_REWARD, db=db)
 
         # Bio bonus is paid at most once per claim.
         bio_bonus = await has_bot_in_bio(uid_int)
@@ -455,7 +446,6 @@ async def weekly_reward_cmd(message: Message):
         user_cards[card_id]["amount"] += 1
         user["total_claimed"] = user.get("total_claimed", 0) + 1
         save_db()
-        quest_progress(user_id, "shards", total_reward, db=db)
 
         log_action(db, user_id, {
             "type": "weekly_claim",
@@ -635,9 +625,6 @@ async def bowling_roll_cmd(message: Message):
         user_data["nexus_shards"] = user_data.get("nexus_shards", 0) + shards_won
 
     save_db()
-    quest_progress(user_id, "roll", db=db)
-    if shards_won:
-        quest_progress(user_id, "shards", shards_won, db=db)
 
     if shards_won:
         log_action(db, user_id, {
@@ -719,9 +706,6 @@ async def basketball_throw_cmd(message: Message):
         user_data["nexus_shards"] = user_data.get("nexus_shards", 0) + shards_won
 
     save_db()
-    quest_progress(user_id, "throw", db=db)
-    if shards_won:
-        quest_progress(user_id, "shards", shards_won, db=db)
 
     if shards_won:
         log_action(db, user_id, {
@@ -1185,7 +1169,6 @@ async def shard_claim_cb(cq: CallbackQuery):
         "chat_title": cq.message.chat.title or "Group",
     })
     save_db()
-    quest_progress(user_id, "shards", reward, db=db)
 
     await cq.answer(f"You claimed {reward:,} Shards!", show_alert=True)
     await _edit_shard_drop(cq.message.chat.id, cq.message.message_id,
@@ -1468,8 +1451,6 @@ async def seize_cmd(message: Message, command: CommandObject):
 
     await check_and_reward_referral(user_id, db)
     save_db()
-    quest_progress(user_id, "seize", db=db)
-    quest_progress(user_id, "shards", total_earned, db=db)
 
     display_rarity     = format_rarity(global_card["rarity"])
     bonus_breakdown    = f" (+{speed_bonus} Speed⚡)" if speed_bonus else ""
@@ -2039,8 +2020,6 @@ async def accept_trade_cb(cq: CallbackQuery):
     })
     save_db()
     await config.flush_db_now()
-    quest_progress(sender_id, "trade", db=db)
-    quest_progress(target_id, "trade", db=db)
 
     trade["status"] = "completed"
     active_trades.pop(trade_id, None)
@@ -2504,15 +2483,6 @@ async def inline_query_handler(inline_query: InlineQuery):
     target_user_id = str(inline_query.from_user.id)
     query          = ""
 
-    # Christmas: "@bot snowman" -> flex card of the user's own snowman
-    if query_raw.lower() == "snowman":
-        try:
-            from christmas import snowman_inline
-            await snowman_inline(inline_query)
-            return
-        except Exception as e:
-            print(f"[INLINE] snowman flex failed: {e!r}")
-
     if query_raw.lower().startswith("card_user."):
         rest  = query_raw[len("card_user."):]
         parts = rest.split(maxsplit=1)
@@ -2830,17 +2800,6 @@ async def start_cmd(message: Message, command: CommandObject):
         from mines import webmine_cmd
         await webmine_cmd(message)
         return
-
-    # ── Christmas deep-link handler ──────────────────────────────────────────
-    # Reached via the "ho ho here" button Xmas DM-only commands show in groups:
-    # t.me/<bot>?start=xm_<command>  (also works for /start xm_christmas).
-    if command.args and command.args.startswith("xm_"):
-        try:
-            from christmas import xm_start_dispatch
-            if await xm_start_dispatch(message, command.args):
-                return
-        except Exception as e:
-            print(f"[start] xmas deep-link failed: {e!r}")
 
     # ── Referral deep-link handler ──────────────────────────────────────────
     if command.args and command.args.startswith("ref_"):
@@ -4998,7 +4957,6 @@ def spin_roll(uid) -> dict:
         log_action(db, str(uid), {"type": "spin", "reward": reward})
     except Exception:
         pass
-    quest_progress(uid, "spin", db=db)   # Christmas quest: spin 1 time
     return {"reward": reward, "status": _spin_payload(user)}
 
 
