@@ -19,6 +19,7 @@ from aiogram import F
 import html as _html_mod
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
+    BufferedInputFile,
     Message, CallbackQuery,
     InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto, WebAppInfo
 )
@@ -961,6 +962,19 @@ def _xm_top_caption(viewer_id: int = 0) -> str:
             f"\n━━━━━━━━━━━━━━━━━\n{your}\n<i>Christmas cards in total: {len(xm_ids)}</i>")
 
 
+_xm_top_file_id = None
+
+
+async def _xm_top_photo():
+    """Telegram often fails to fetch this host by URL, so the bot downloads it and uploads it itself."""
+    if _xm_top_file_id:
+        return _xm_top_file_id
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as http:
+        async with http.get(XM_TOP_IMAGE, headers={"User-Agent": "Mozilla/5.0"}) as resp:
+            resp.raise_for_status()
+            return BufferedInputFile(await resp.read(), filename="topxmas.jpg")
+
+
 def _xm_top_kb(owner_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="Refresh", callback_data=f"xmtop_refresh:{owner_id}"),
@@ -970,15 +984,18 @@ def _xm_top_kb(owner_id: int) -> InlineKeyboardMarkup:
 
 @main_router.message(Command("topxmas"))
 async def top_xmas_cmd(message: Message):
+    global _xm_top_file_id
     uid_int = message.from_user.id
     if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
     caption = _xm_top_caption(uid_int)
     kb = _xm_top_kb(uid_int)
     try:
-        await smart_reply_photo(message, photo=XM_TOP_IMAGE, caption=caption,
-                                reply_markup=kb, parse_mode=ParseMode.HTML)
-    except Exception:
-        # image could not be fetched by Telegram -> still show the list
+        sent = await smart_reply_photo(message, photo=await _xm_top_photo(), caption=caption,
+                                       reply_markup=kb, parse_mode=ParseMode.HTML)
+        _xm_top_file_id = sent.photo[-1].file_id
+    except Exception as e:
+        # image could not be sent -> still show the list, and log why
+        print(f"[topxmas] image failed: {e!r}")
         await smart_reply(message, caption, reply_markup=kb, parse_mode=ParseMode.HTML)
 
 

@@ -4277,25 +4277,27 @@ async def _show_cardlists_anime_page(event, edit=False, page=0, owner_id=None):
         if a.lower().strip() not in hidden_lower
     )
 
-    if not anime_titles:
-        text = "<b>「 Anime List 🪐 」</b>\n━━━━━━━━━━━━━━━━━\nNo cards are registered yet."
-        await _cl_show(event, text, None, edit=edit)
-        return
+    # Event sections are numbered entries at the top of the list: (label, callback_data)
+    entries = [
+        ("Halloween 🎃", f"cl_ev|{owner_id}|hw|0"),
+        ("Diwali 🪔", f"cl_ev|{owner_id}|dw|0"),
+        ("Christmas 🎄", f"cl_ev|{owner_id}|xm|0"),
+    ] + [(a, f"cl_an|{owner_id}|{_cl_anime_hash_key(a)}") for a in anime_titles]
 
-    total = len(anime_titles)
+    total = len(entries)
     total_pages = max(1, (total - 1) // CARDLISTS_PER_PAGE + 1)
     if page >= total_pages: page = total_pages - 1
     if page < 0: page = 0
 
     start = page * CARDLISTS_PER_PAGE
     end = min(start + CARDLISTS_PER_PAGE, total)
-    sliced = anime_titles[start:end]
+    sliced = entries[start:end]
 
     lines = []
-    for i, anime in enumerate(sliced):
+    for i, (label, _) in enumerate(sliced):
         idx = start + i + 1
         connector = "╰─" if i == len(sliced) - 1 else "├─"
-        lines.append(f"{connector} [{idx}] {anime}")
+        lines.append(f"{connector} [{idx}] {label}")
 
     text = (
         "<b>「 Anime List 🪐 」\n"
@@ -4307,21 +4309,14 @@ async def _show_cardlists_anime_page(event, edit=False, page=0, owner_id=None):
 
     # Number buttons laid out 4 + 4 + 2
     number_buttons = [
-        InlineKeyboardButton(text=str(start + i + 1), callback_data=f"cl_an|{owner_id}|{_cl_anime_hash_key(anime)}")
-        for i, anime in enumerate(sliced)
+        InlineKeyboardButton(text=str(start + i + 1), callback_data=data)
+        for i, (_, data) in enumerate(sliced)
     ]
     rows = []
     for chunk_size in (4, 4, 2):
         if not number_buttons: break
         rows.append(number_buttons[:chunk_size])
         number_buttons = number_buttons[chunk_size:]
-
-    # Event sections
-    rows.append([
-        InlineKeyboardButton(text="🎃 Halloween", callback_data=f"cl_ev|{owner_id}|hw|0"),
-        InlineKeyboardButton(text="🪔 Diwali", callback_data=f"cl_ev|{owner_id}|dw|0"),
-        InlineKeyboardButton(text="🎄 Christmas", callback_data=f"cl_ev|{owner_id}|xm|0"),
-    ])
 
     nav = []
     if page > 0:
