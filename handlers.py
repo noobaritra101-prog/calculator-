@@ -2425,9 +2425,9 @@ def _build_leaderboard(db: dict, viewer_id: str, mode: str):
         # one more than the player directly above is needed to pass them
         need = max(1, _lb_value(top[user_rank - 2][1], mode) - _lb_value(top[user_rank - 1][1], mode) + 1)
         word = unit[:-1] if need == 1 else unit
-        text += f"\n㊌ Need {need:,} {word} to reach next rank"
+        text += f"\n<b>㊌ Need {need:,} {word} to reach next rank</b>"
     elif user_rank == 1:
-        text += "\n㊌ You are at the top rank"
+        text += "\n<b>㊌ You are at the top rank</b>"
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
