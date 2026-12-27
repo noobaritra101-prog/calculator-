@@ -34,7 +34,7 @@ from config import (
 )
 
 from handlers import (
-    _seed_builtin_promos, _trigger_shard_drop,
+    _seed_builtin_promos, _trigger_shard_drop, smart_reply,
     _get_join_targets, _save_join_targets, _fj_settings, _get_join_style,
     _get_join_btn_text, _fj_set_map, _join_btn,
 )
@@ -660,6 +660,114 @@ async def ping_cmd(message: Message):
 # picks it up and finishes the edit once the bot is back online.
 REFRESH_STATE_FILE = "refresh_pending.json"
 
+# ==========================================
+# /update  (supreme owner only): pull the latest code from GitHub and restart
+# ==========================================
+UPDATE_ZIP_URL = "https://api.github.com/repos/noobaritra101-prog/calculator-/zipball"
+BOT_DIR = os.path.dirname(os.path.abspath(__file__))
+_UPDATE_LOCK = asyncio.Lock()
+
+
+def _update_protected(rel: str) -> bool:
+    """Data and secrets that an update must never overwrite."""
+    parts = rel.lower().split("/")
+    name = parts[-1]
+    if any(p.startswith(".") or p in ("__pycache__", "_update_backup") for p in parts):
+        return True
+    if name.endswith(".txt"):
+        return name != "requirements.txt"
+    return name.endswith((".json", ".db", ".sqlite", ".log", ".session", ".zip"))
+
+
+def _apply_update(blob: bytes) -> list:
+    """Validates the whole download first, then writes changed files. Returns their paths."""
+    import zipfile, shutil, subprocess
+
+    changed = {}
+    with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+        for info in zf.infolist():
+            rel = info.filename.partition("/")[2]   # drop GitHub's top folder
+            if info.is_dir() or not rel or ".." in rel.split("/") or _update_protected(rel):
+                continue
+            data = zf.read(info)
+            dest = os.path.join(BOT_DIR, rel)
+            if os.path.exists(dest):
+                with open(dest, "rb") as f:
+                    if f.read() == data:
+                        continue
+            if rel.endswith(".py"):
+                compile(data, rel, "exec")          # a syntax error aborts the update
+            changed[rel] = data
+
+    if changed and not os.path.exists(os.path.join(BOT_DIR, "Main.py")):
+        raise RuntimeError("Main.py not found next to a_handlers.py")
+
+    if "requirements.txt" in changed:
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            req = os.path.join(tmp, "requirements.txt")
+            with open(req, "wb") as f:
+                f.write(changed["requirements.txt"])
+            subprocess.run([sys.executable, "-m", "pip", "install", "-r", req],
+                           check=True, capture_output=True, timeout=240)
+
+    backup = os.path.join(BOT_DIR, "_update_backup")
+    shutil.rmtree(backup, ignore_errors=True)       # keeps only the last update's originals
+    for rel, data in changed.items():
+        dest = os.path.join(BOT_DIR, rel)
+        if os.path.exists(dest):
+            saved = os.path.join(backup, rel)
+            os.makedirs(os.path.dirname(saved), exist_ok=True)
+            shutil.copy2(dest, saved)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as f:
+            f.write(data)
+    return sorted(changed)
+
+
+@main_router.message(Command("update"))
+async def update_cmd(message: Message):
+    if message.from_user.id != SUPREME_OWNER_ID: return
+    if _UPDATE_LOCK.locked():
+        await smart_reply(message, "An update is already running.")
+        return
+
+    async with _UPDATE_LOCK:
+        status = await smart_reply(message, "<b>Pulling updates from GitHub...</b>", parse_mode=ParseMode.HTML)
+        try:
+            import aiohttp
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as http:
+                async with http.get(UPDATE_ZIP_URL) as resp:
+                    resp.raise_for_status()
+                    blob = await resp.read()
+            changed = await asyncio.to_thread(_apply_update, blob)
+        except Exception as e:
+            await status.edit_text(f"<b>Update failed</b>\n<code>{_html_esc(repr(e)[:500])}</code>",
+                                   parse_mode=ParseMode.HTML)
+            return
+
+        if not changed:
+            await status.edit_text("<b>Already up to date.</b>", parse_mode=ParseMode.HTML)
+            return
+
+        listing = "\n".join(changed[:20])
+        if len(changed) > 20:
+            listing += f"\n... and {len(changed) - 20} more"
+        summary = f"<b>Updated {len(changed)} file(s):</b>\n<code>{_html_esc(listing)}</code>"
+        await status.edit_text(f"{summary}\n\n<b>Restarting...</b>", parse_mode=ParseMode.HTML)
+        try:
+            with open(REFRESH_STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump({"chat_id": status.chat.id, "message_id": status.message_id,
+                           "started_at": time.time(), "summary": summary}, f)
+        except Exception:
+            pass
+
+        save_db()
+        await config.flush_db_now()
+        await perform_backup()
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
 @main_router.message(Command("refresh"))
 async def refresh_cmd(message: Message):
     if message.from_user.id not in ADMIN_IDS: return
@@ -705,11 +813,14 @@ async def _finish_refresh_notice():
         return
 
     elapsed = time.time() - state.get("started_at", time.time())
+    text = f"✅ <b>Refresh complete!</b> Bot engines are back online.\n⏱ <b>Downtime:</b> <code>{elapsed:.1f}s</code>"
+    if state.get("summary"):   # restart came from /update: keep its file list, no emojis
+        text = f"{state['summary']}\n\n<b>Update complete.</b> Downtime: <code>{elapsed:.1f}s</code>"
     try:
         await bot.edit_message_text(
             chat_id=state["chat_id"],
             message_id=state["message_id"],
-            text=f"✅ <b>Refresh complete!</b> Bot engines are back online.\n⏱ <b>Downtime:</b> <code>{elapsed:.1f}s</code>",
+            text=text,
             parse_mode=ParseMode.HTML
         )
     except Exception:

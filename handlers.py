@@ -4320,6 +4320,7 @@ async def _show_cardlists_anime_page(event, edit=False, page=0, owner_id=None):
     rows.append([
         InlineKeyboardButton(text="🎃 Halloween", callback_data=f"cl_ev|{owner_id}|hw|0"),
         InlineKeyboardButton(text="🪔 Diwali", callback_data=f"cl_ev|{owner_id}|dw|0"),
+        InlineKeyboardButton(text="🎄 Christmas", callback_data=f"cl_ev|{owner_id}|xm|0"),
     ])
 
     nav = []
@@ -4576,10 +4577,11 @@ async def cardlists_card_view_cb(cq: CallbackQuery):
     await cq.answer()
 
 
-# ---- Event sections (Halloween / Diwali) -------------------------------
+# ---- Event sections (Halloween / Diwali / Christmas) -------------------------------
 _CL_EVENTS = {
     "hw": ("🎃", "Halloween", lambda c: config.is_halloween_card(c)),
     "dw": ("🪔", "Diwali",    lambda c: config.is_diwali_edition_card(c)),
+    "xm": ("🎄", "Christmas", lambda c: c.get("event") == "christmas" or "🎄" in str(c.get("name", ""))),
 }
 
 
@@ -4608,7 +4610,9 @@ async def cardlists_event_cb(cq: CallbackQuery):
     db = load_db()
     owned_cards = db.get("users", {}).get(str(uid_int), {}).get("cards", {})
     cards = [(cid, c) for cid, c in db.get("global_cards", {}).items() if match(c)]
-    cards.sort(key=lambda x: (RARITY_ORDER.get(format_rarity(x[1].get("rarity", "")), 99), str(x[1].get("name", "")).lower()))
+    # owned cards first, then by rarity and name
+    cards.sort(key=lambda x: (not (x[0] in owned_cards and owned_cards[x[0]].get("amount", 0) > 0),
+                              RARITY_ORDER.get(format_rarity(x[1].get("rarity", "")), 99), str(x[1].get("name", "")).lower()))
 
     if not cards:
         await cq.answer(f"No {label} cards yet.", show_alert=True)
