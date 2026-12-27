@@ -10,6 +10,7 @@ import difflib
 import unicodedata
 from datetime import datetime, timezone, timedelta
 from aiogram import F
+from aiogram.types import ReplyParameters
 from aiogram.types import (
     Message, CallbackQuery, InlineQuery,
     InlineKeyboardMarkup, InlineKeyboardButton,
@@ -4217,47 +4218,75 @@ CARDLISTS_PER_PAGE = 10  # laid out as 4 + 4 + 2 button rows
 CARDLISTS_IMAGE = "https://i.ibb.co/tPsCGwzD/file-0000000067688211aafc9d276d2f5216.png"
 
 
-async def _cl_show(event, text: str, markup, edit: bool = False):
-    """Renders every /cardlists screen as a photo message with CARDLISTS_IMAGE.
-    Falls back to plain text if the caption would exceed Telegram's 1024 limit or
-    the image can't be sent. Old text-only cardlists messages are replaced by a photo."""
-    use_photo = len(text) <= 1024
-    if isinstance(event, CallbackQuery):
-        msg = event.message
-        if edit:
-            try:
-                if msg.photo and use_photo:
-                    await msg.edit_caption(caption=text, reply_markup=markup, parse_mode=ParseMode.HTML)
-                    return
-                if (not msg.photo) and (not use_photo):
-                    await msg.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
-                    return
-            except TelegramBadRequest as e:
-                if "not modified" in str(e).lower():
-                    return
-            # photo <-> text switch (or edit refused): replace the message
-            try:
-                await msg.delete()
-            except Exception:
-                pass
-            try:
-                if use_photo:
-                    await bot.send_photo(msg.chat.id, photo=CARDLISTS_IMAGE, caption=text, reply_markup=markup, parse_mode=ParseMode.HTML)
-                else:
-                    await bot.send_message(msg.chat.id, text, reply_markup=markup, parse_mode=ParseMode.HTML)
-            except Exception:
-                await bot.send_message(msg.chat.id, text, reply_markup=markup, parse_mode=ParseMode.HTML)
-            return
-        target = msg
-    else:
-        target = event
+def _cl_screen(title: str, body: str, note: str) -> str:
+    """One /cardlists screen as rich HTML: image, heading, list, quote."""
+    return f'<img src="{CARDLISTS_IMAGE}"/><h3>{title}</h3>{body}<aside>{note}</aside>'
+
+
+def _cl_checklist(items) -> str:
+    """items: (label_html, done) pairs."""
+    return "<ul>" + "".join(
+        f'<li><input type="checkbox"{" checked" if done else ""}>{label}</li>' for label, done in items
+    ) + "</ul>"
+
+
+def _cl_plain(rich: str) -> str:
+    """Normal-HTML copy of a rich screen, used if rich messages can't be sent."""
+    def _ol(m):
+        start = int(m.group(1))
+        items = re.findall(r"<li>(.*?)</li>", m.group(2))
+        return "".join(f"[{start + i}] {t}\n" for i, t in enumerate(items))
+
+    t = re.sub(r"<img[^>]*>", "", rich)
+    t = re.sub(r'<ol start="(\d+)">(.*?)</ol>', _ol, t)
+    t = t.replace('<li><input type="checkbox" checked>', "⬤ ").replace('<li><input type="checkbox">', "◯ ")
+    t = t.replace("</li>", "\n").replace("<ul>", "").replace("</ul>", "")
+    t = t.replace("<h3>", "<b>").replace("</h3>", "</b>\n\n").replace("<br>", "\n")
+    return t.replace("<aside>", "\n<blockquote>").replace("</aside>", "</blockquote>")
+
+
+async def _cl_show(event, rich: str, markup, edit: bool = False):
+    """Shows a /cardlists screen as a rich message, falling back to plain HTML."""
+    is_cb = isinstance(event, CallbackQuery)
+    msg = event.message if is_cb else event
     try:
-        if use_photo:
-            await target.reply_photo(photo=CARDLISTS_IMAGE, caption=text, reply_markup=markup, parse_mode=ParseMode.HTML)
+        from aiogram.types import InputRichMessage   # needs a recent aiogram
+        content = InputRichMessage(html=rich)
+    except Exception as e:
+        print(f"[cardlists] rich messages unavailable: {e!r}")
+        content = None
+
+    if is_cb and edit:
+        try:
+            if content is not None:
+                await bot.edit_message_text(chat_id=msg.chat.id, message_id=msg.message_id,
+                                            rich_message=content, reply_markup=markup)
+            else:
+                await msg.edit_text(_cl_plain(rich), reply_markup=markup, parse_mode=ParseMode.HTML)
             return
-    except Exception:
-        pass
-    await target.reply(text, reply_markup=markup, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            if "not modified" in str(e).lower():
+                return
+            print(f"[cardlists] edit failed: {e!r}")   # e.g. an old photo menu: replace it
+
+    thread_id = msg.message_thread_id if msg.is_topic_message else None
+    reply_to = None if is_cb else ReplyParameters(message_id=msg.message_id)
+    sent = False
+    if content is not None:
+        try:
+            await bot.send_rich_message(chat_id=msg.chat.id, rich_message=content, reply_markup=markup,
+                                        message_thread_id=thread_id, reply_parameters=reply_to)
+            sent = True
+        except Exception as e:
+            print(f"[cardlists] rich send failed: {e!r}")
+    if not sent:
+        await bot.send_message(msg.chat.id, _cl_plain(rich), reply_markup=markup, parse_mode=ParseMode.HTML,
+                               message_thread_id=thread_id, reply_parameters=reply_to)
+    if is_cb and edit:
+        try:
+            await msg.delete()
+        except Exception:
+            pass
 
 
 def _cl_close_btn(owner_id) -> InlineKeyboardButton:
@@ -4293,19 +4322,9 @@ async def _show_cardlists_anime_page(event, edit=False, page=0, owner_id=None):
     end = min(start + CARDLISTS_PER_PAGE, total)
     sliced = entries[start:end]
 
-    lines = []
-    for i, (label, _) in enumerate(sliced):
-        idx = start + i + 1
-        connector = "╰─" if i == len(sliced) - 1 else "├─"
-        lines.append(f"{connector} [{idx}] {label}")
-
-    text = (
-        "<b>「 Anime List 🪐 」\n"
-        "━━━━━━━━━━━━━━━━━\n"
-        + "\n".join(lines) +
-        "\n━━━━━━━━━━━━━━━━━\n"
-        f"<blockquote>Page {page+1}/{total_pages}</blockquote></b>"
-    )
+    items = "".join(f"<li>{_html.escape(label, quote=False)}</li>" for label, _ in sliced)
+    text = _cl_screen("「 Anime List 🪐 」", f'<ol start="{start + 1}">{items}</ol>',
+                      f"Page {page+1}/{total_pages}")
 
     # Number buttons laid out 4 + 4 + 2
     number_buttons = [
@@ -4425,14 +4444,16 @@ async def _show_cardlists_rarity_picker(event, anime_name: str, edit=False, owne
     total_owned = divine_owned + elite_owned + basic_owned
     total_all   = divine_total + elite_total + basic_total
 
-    text = (
-        f"<b>Anime - 「 {anime_name} 」\n"
-        f"Total Cards: ({total_owned}/{total_all})\n"
-        f"[❄️] Total divine : ({divine_owned}/{divine_total})\n"
-        f"[⚓] Total elite : ({elite_owned}/{elite_total})\n"
-        f"[🎴] Total Basic: ({basic_owned}/{basic_total})</b>\n\n"
-        "<blockquote>Choose a rarity:</blockquote>"
+    checklist = _cl_checklist(
+        (f"{name}: {owned}/{count}", count > 0 and owned == count)
+        for name, owned, count in (
+            ("❄️ Divine", divine_owned, divine_total),
+            ("⚓ Elite", elite_owned, elite_total),
+            ("🎴 Basic", basic_owned, basic_total),
+        )
     )
+    text = _cl_screen(f"「 {_html.escape(anime_name, quote=False)} 」", checklist,
+                      f"Total Cards: {total_owned}/{total_all}<br>Choose a rarity")
 
     top_row = [r for r in RARITIES if r != "Basic 🃏"]
     bottom_row = [r for r in RARITIES if r == "Basic 🃏"]
@@ -4539,21 +4560,14 @@ async def cardlists_card_view_cb(cq: CallbackQuery):
 
     owned_count = sum(1 for cid, _ in filtered if cid in owned_cards and owned_cards[cid].get("amount", 0) > 0)
 
-    lines = []
-    for cid, c in sliced:
-        is_owned = cid in owned_cards and owned_cards[cid].get("amount", 0) > 0
-        dot = "⬤" if is_owned else "◯"
-        lines.append(f"{dot} {c['name']}")
-
-    text = (
-        f"<b>「 {anime_name} — {rarity_display} 」</b>\n"
-        "━━━━━━━━━━━━━━━━━\n"
-        + "\n".join(lines) +
-        "\n━━━━━━━━━━━━━━━━━\n"
-        f"<blockquote><b>Collected: ({owned_count}/{total})\n⬤  - Owned \n◯  - not owned</b></blockquote>"
+    checklist = _cl_checklist(
+        (_html.escape(str(c["name"]), quote=False), cid in owned_cards and owned_cards[cid].get("amount", 0) > 0)
+        for cid, c in sliced
     )
+    note = f"Collected: {owned_count}/{total}"
     if total_pages > 1:
-        text += f"\nPage <b>{page+1}/{total_pages}</b>"
+        note += f"<br>Page {page+1}/{total_pages}"
+    text = _cl_screen(f"「 {_html.escape(anime_name, quote=False)} — {rarity_display} 」", checklist, note)
 
     nav = []
     if page > 0:
@@ -4624,22 +4638,16 @@ async def cardlists_event_cb(cq: CallbackQuery):
         return cid in owned_cards and owned_cards[cid].get("amount", 0) > 0
 
     owned_count = sum(1 for cid, _ in cards if _is_owned(cid))
-    lines = []
-    for cid, c in cards[start:end]:
-        dot = "⬤" if _is_owned(cid) else "◯"
+    def _label(c):
         r = format_rarity(c.get("rarity", ""))
         r_icon = r.rpartition(" ")[2] if r else ""
-        lines.append(f"{dot} {_cl_html.escape(str(c.get('name', 'Unknown')))} 〔{r_icon}〕")
+        return f"{_html.escape(str(c.get('name', 'Unknown')), quote=False)} 〔{r_icon}〕"
 
-    text = (
-        f"<b>「 {icon} {label} Edition 」</b>\n"
-        "━━━━━━━━━━━━━━━━━\n"
-        + "\n".join(lines) +
-        "\n━━━━━━━━━━━━━━━━━\n"
-        f"<blockquote><b>Collected: ({owned_count}/{total})\n⬤  - Owned \n◯  - not owned</b></blockquote>"
-    )
+    checklist = _cl_checklist((_label(c), _is_owned(cid)) for cid, c in cards[start:end])
+    note = f"Collected: {owned_count}/{total}"
     if total_pages > 1:
-        text += f"\nPage <b>{page+1}/{total_pages}</b>"
+        note += f"<br>Page {page+1}/{total_pages}"
+    text = _cl_screen(f"「 {icon} {label} Edition 」", checklist, note)
 
     nav = []
     if page > 0:
