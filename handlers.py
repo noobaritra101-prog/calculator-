@@ -3189,7 +3189,7 @@ BUILTIN_PROMOS = {
             {
                 "type": "anycard", "rarity": "Divine ❄️", "amount": 1,
                 "exclude_ids": ["DB-0513F7", "DB-F23ECD"],
-                "exclude_series": ["bleach", "demonslayer", "haikyu", "naruto", "onepiece"],
+                "exclude_series": ["bleach", "demonslayer", "haikyu", "lookism", "naruto", "onepiece"],
                 "exclude_christmas": True,
                 "locked_chance": 25,        # 25% locked series, 75% unlocked
                 "locked_picks_per_anime": 2,  # only 2 random cards from each locked anime are in the pool
