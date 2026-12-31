@@ -3756,6 +3756,16 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
                 banners_awarded.append((banner_meta.get("name", "Unnamed"), target_bid, qty))
 
     promo["claimed_by"].append(user_id)
+    # Save what this user got, for the /newstats txt report.
+    promo.setdefault("claim_rewards", {})[user_id] = {
+        "cards": [
+            {"name": c["name"], "anime": c["anime"], "rarity": format_rarity(c["rarity"]),
+             "locked": c["anime"].lower().strip() in locked_animes_lower}
+            for c, _ in cards_awarded
+        ],
+        "banners": [f"{bname} (ID {bid}) x{qty}" for bname, bid, qty in banners_awarded],
+        "shards": shards_awarded,
+    }
     if new_player:
         promo.setdefault("new_claims", []).append(user_id)
     await check_and_reward_referral(user_id, db)
@@ -3844,7 +3854,55 @@ async def new_year_stats_cmd(message: Message):
         f"Older players: <b>{total - new:,}</b>",
         f"Redeem Shards given: <b>{total * shards:,}</b>",
     ]
-    await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="📄 Generate TXT", callback_data="newstats_txt")
+    ]])
+    await message.reply("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@main_router.callback_query(F.data == "newstats_txt")
+async def new_year_stats_txt_cb(cq: CallbackQuery):
+    """Admin only: txt of who got what from HAPPYNEWYEAR, locked-series pulls first."""
+    if cq.from_user.id not in ADMIN_IDS:
+        await cq.answer("Admins only.", show_alert=True)
+        return
+    db = load_db()
+    promo = db.get("promos", {}).get("HAPPYNEWYEAR", {})
+    claimed = promo.get("claimed_by", [])
+    if not claimed:
+        await cq.answer("No one has redeemed yet.", show_alert=True)
+        return
+    await cq.answer("Generating...")
+
+    records = promo.get("claim_rewards", {})
+    rich, normal, unknown = [], [], []
+    for uid in claimed:
+        user = db.get("users", {}).get(uid, {})
+        name = user.get("first_name") or user.get("name") or "Unknown"
+        username = user.get("username")
+        who = f"{name}{f' (@{username})' if username else ''} | ID {uid}"
+        rec = records.get(uid)
+        if rec is None:
+            unknown.append(who)
+            continue
+        cards = ", ".join(
+            f"{c['name']} [{c['anime']}] {c['rarity']}{' (LOCKED)' if c['locked'] else ''}"
+            for c in rec["cards"]) or "no card"
+        entry = (f"{who}\n   Card: {cards}\n"
+                 f"   Banner: {', '.join(rec['banners']) or 'none'}\n"
+                 f"   Redeem Shards: {rec['shards']}")
+        (rich if any(c["locked"] for c in rec["cards"]) else normal).append(entry)
+
+    out = ["HAPPYNEWYEAR REWARD REPORT",
+           f"Total: {len(claimed)} | Rich: {len(rich)} | Normal: {len(normal)} | Not recorded: {len(unknown)}"]
+    for title, entries in (("RICH REWARD (locked series card)", rich), ("NORMAL REWARD", normal),
+                           ("REDEEMED BEFORE TRACKING (reward not recorded)", unknown)):
+        if entries:
+            out += ["", f"===== {title} =====", ""]
+            out += [f"{i}. {e}" for i, e in enumerate(entries, 1)]
+
+    doc = BufferedInputFile("\n".join(out).encode("utf-8"), filename="newyear_rewards.txt")
+    await cq.message.answer_document(doc)
 
 
 # ==========================================
