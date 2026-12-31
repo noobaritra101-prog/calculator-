@@ -918,68 +918,58 @@ def build_result_text(state: dict, battle: dict, db: dict) -> str:
     link_a = _link(uid_a, name_a)
     link_b = _link(uid_b, name_b)
 
-    lines = [
-        "<b>「 ⚡ NEXUS AWAKENING — RESULT ぁ 」</b>",
-        "━━━━━━━━━━━━━━",
-    ]
+    parts = ["<h1>「 ⚡ NEXUS AWAKENING — RESULT ぁ 」</h1>", "<hr/>"]
+
+    def card(cid: str) -> dict:
+        cd = db["global_cards"].get(cid, {})
+        return {"name": html.escape(cd.get("name", "?"))}
 
     for role in ROLES:
         res  = cr[role]
         icon = ROLE_ICONS[role]
-        cd_a = db["global_cards"].get(roster_a[role], {})
-        cd_b = db["global_cards"].get(roster_b[role], {})
+        cd_a = card(roster_a[role])
+        cd_b = card(roster_b[role])
         w    = res["winner"]
 
         note = ""
         if role == "Luck":
             side = name_a if w == "a" else name_b
-            note = f" <i>(→ {side})</i>"
+            note = f" <i>(→ {html.escape(side)})</i>"
 
         if role == "Luck":
             if w == "a":
                 winner_link = link_a
-                body = f" <i><b>{cd_a.get('name','?')} was favored by fortune over {cd_b.get('name','?')}. (+1)</b></i>"
+                body = f"<i><b>{cd_a.get('name','?')} was favored by fortune over {cd_b.get('name','?')}. (+1)</b></i>"
             elif w == "b":
                 winner_link = link_b
-                body = f" <i><b>{cd_b.get('name','?')} was favored by fortune over {cd_a.get('name','?')}. (+1)</b></i>"
+                body = f"<i><b>{cd_b.get('name','?')} was favored by fortune over {cd_a.get('name','?')}. (+1)</b></i>"
             else:
                 winner_link = "Draw"
-                body = f" <i><b>{cd_a.get('name','?')} and {cd_b.get('name','?')} shared equal fortune.</b></i>"
+                body = f"<i><b>{cd_a.get('name','?')} and {cd_b.get('name','?')} shared equal fortune.</b></i>"
         else:
             if w == "a":
                 winner_link = link_a
-                body = f" <i><b>{cd_a.get('name','?')} defeated {cd_b.get('name','?')}. (+1)</b></i>"
+                body = f"<i><b>{cd_a.get('name','?')} defeated {cd_b.get('name','?')}. (+1)</b></i>"
             elif w == "b":
                 winner_link = link_b
-                body = f" <i><b>{cd_b.get('name','?')} defeated {cd_a.get('name','?')}. (+1)</b></i>"
+                body = f"<i><b>{cd_b.get('name','?')} defeated {cd_a.get('name','?')}. (+1)</b></i>"
             else:
                 winner_link = "Draw"
-                body = f" <i><b>{cd_a.get('name','?')} and {cd_b.get('name','?')} fought to a draw.</b></i>"
+                body = f"<i><b>{cd_a.get('name','?')} and {cd_b.get('name','?')} fought to a draw.</b></i>"
 
-        lines.append(f"{icon} <b>{role}</b> - {winner_link}{note}")
-        lines.append(body)
-        lines.append("")
-
-    if lines[-1] == "":
-        lines.pop()
-
-    lines.append("━━━━━━━━━━━━━━")
-    lines.append("📊 <b>Score</b>")
+        parts.append(f"<p>{icon} <b>{role}</b> - {winner_link}{note}<br>{body}</p>")
 
     winner_uid = battle["winner"]
+    tag_a = "  [ Winner ]" if winner_uid == uid_a else ""
+    tag_b = "  [ Winner ]" if winner_uid == uid_b else ""
+    parts.append("<hr/><h2>📊 Score</h2><ul>")
+    parts.append(f"<li>{link_a} — {_fmt_score(battle['score_a'])}{tag_a}</li>")
+    parts.append(f"<li>{link_b} — {_fmt_score(battle['score_b'])}{tag_b}</li>")
+    parts.append("</ul>")
     if winner_uid is None:
-        lines.append(f" {link_a} — {_fmt_score(battle['score_a'])}")
-        lines.append(f" {link_b} — {_fmt_score(battle['score_b'])}")
-        lines.append("\n⚖️ <b>DRAW!</b>")
-    else:
-        if winner_uid == uid_a:
-            lines.append(f" {link_a} — {_fmt_score(battle['score_a'])}  [ Winner ]")
-            lines.append(f" {link_b} — {_fmt_score(battle['score_b'])}")
-        else:
-            lines.append(f" {link_a} — {_fmt_score(battle['score_a'])}")
-            lines.append(f" {link_b} — {_fmt_score(battle['score_b'])}  [ Winner ]")
+        parts.append("<p>⚖️ <b>DRAW!</b></p>")
 
-    return "\n".join(lines)
+    return "".join(parts)
 
 
 # ==========================================
@@ -1630,16 +1620,14 @@ async def _finalize_mutual_draw(key: frozenset, chat_id: int, db: dict, msg_id: 
     _versus_daily[uid_key_a] = _versus_daily.get(uid_key_a, 0) + 1
     _versus_daily[uid_key_b] = _versus_daily.get(uid_key_b, 0) + 1
 
-    final_text = (
-        "<b>「 ⚡ NEXUS AWAKENING ぁ 」</b>\n"
-        "━━━━━━━━━━━━━━━━━\n"
-        f"🤝 <b>{_link(uid_a, state['name_a'])}</b> and <b>{_link(uid_b, state['name_b'])}</b> "
-        "agreed to a draw.\n"
-        "━━━━━━━━━━━━━━━━━\n\n"
-        "<b>「 𝗩𝗘𝗥𝗦𝗨𝗦 𝗥𝗘𝗪𝗔𝗥𝗗𝗦 」</b>\n"
-        "⚖️ Match ended in a mutual draw! No rewards distributed."
-    )
-    await _safe_edit_photo_board(chat_id=chat_id, msg_id=msg_id, text=final_text, kb=None)
+    final_board = InputRichMessage(html=(
+        "<h1>「 ⚡ NEXUS AWAKENING ぁ 」</h1><hr/>"
+        f"<p>🤝 <b>{_link(uid_a, state['name_a'])}</b> and <b>{_link(uid_b, state['name_b'])}</b> "
+        "agreed to a draw.</p><hr/>"
+        "<p><b>「 𝗩𝗘𝗥𝗦𝗨𝗦 𝗥𝗘𝗪𝗔𝗥𝗗𝗦 」</b></p>"
+        "<footer>⚖️ Match ended in a mutual draw! No rewards distributed.</footer>"
+    ))
+    await _safe_edit_photo_board(chat_id=chat_id, msg_id=msg_id, text=final_board, kb=None)
 
     if state.get("match_id"):
         finished_versus[state["match_id"]] = {
@@ -2031,7 +2019,8 @@ async def _finalize_battle(key: frozenset, chat_id: int, db: dict, msg_id: int):
     _versus_daily[uid_key_a] = _versus_daily.get(uid_key_a, 0) + 1
     _versus_daily[uid_key_b] = _versus_daily.get(uid_key_b, 0) + 1
 
-    final_text = result_text + reward_msg
+    reward_html = "".join(f"<p>{line}</p>" for line in reward_msg.split("\n") if line)
+    final_board = InputRichMessage(html=f"{result_text}<hr/>{reward_html}")
     if _display_of(state) == "web":
         # Web Mode: keep the offline chat clean — no scores/clash breakdown
         # posted there. The full result only ever shows inside the app.
@@ -2043,7 +2032,7 @@ async def _finalize_battle(key: frozenset, chat_id: int, db: dict, msg_id: int):
         )
         await _safe_edit_photo_board(chat_id=chat_id, msg_id=state["msg_id"], text=chat_final_text, kb=None)
     else:
-        await _safe_edit_photo_board(chat_id=chat_id, msg_id=state["msg_id"], text=final_text, kb=None)
+        await _safe_edit_photo_board(chat_id=chat_id, msg_id=state["msg_id"], text=final_board, kb=None)
 
     # Stash a snapshot so the webapp can still show the result screen for a
     # short while after the match is gone from active_versus.
