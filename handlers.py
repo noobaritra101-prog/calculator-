@@ -3189,13 +3189,14 @@ BUILTIN_PROMOS = {
             {
                 "type": "anycard", "rarity": "Divine ❄️", "amount": 1,
                 "exclude_ids": ["DB-0513F7", "DB-F23ECD"],
-                "exclude_series": ["bleach", "demonslayer", "haikyu", "lookism", "naruto", "onepiece"],
+                "exclude_series": ["bleach", "demonslayer", "dragonball", "haikyu", "lookism", "naruto", "onepiece"],
                 "exclude_christmas": True,
                 "locked_chance": 25,        # 25% locked series, 75% unlocked
                 "locked_picks_per_anime": 2,  # only 2 random cards from each locked anime are in the pool
                 # Exceptions: these locked series put up to 6 random cards in the pool.
                 "locked_picks_override": {"bluearchive": 6, "recordofragnarok": 6, "genshinimpact": 6},
                 "locked_dupes": False,      # a locked card is never one the user already owns
+                "locked_series_cap": 2,     # a locked series stops dropping after 2 cards, across all players
                 "dupe_chance": 40,          # unlocked: 40% give a card the user already owns
                 # New players: unlocked series only, with this chance of a Kung Fu Panda card.
                 "new_player_series": "kungfupanda",
@@ -3703,6 +3704,16 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
                         picks[anime_key] = keep
                     chosen = {i for ids in picks.values() for i in ids}
                     locked_pool = {k: v for k, v in locked_pool.items() if k in chosen}
+                cap = reward.get("locked_series_cap")
+                if cap:
+                    given = {}
+                    for rec in promo.get("claim_rewards", {}).values():
+                        for c in rec["cards"]:
+                            if c["locked"]:
+                                key = _norm_series(c["anime"])
+                                given[key] = given.get(key, 0) + 1
+                    locked_pool = {k: v for k, v in locked_pool.items()
+                                   if given.get(_norm_series(v["anime"]), 0) < cap}
                 for _ in range(reward.get("amount", 1)):
                     if special:
                         use_special = special_pool and (
