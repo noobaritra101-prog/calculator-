@@ -3449,10 +3449,64 @@ async def giftforme_cmd(message: Message):
         await safe_reply(caption, parse_mode=ParseMode.HTML)
 
 
+# ---- /redeem spam protection ------------------------------------------------
+SPAM_WINDOW = 20        # seconds
+SPAM_USER_LIMIT = 3     # /redeem tries per user per window
+SPAM_GROUP_LIMIT = 8    # /redeem tries per group per window
+SPAM_GROUP_BLOCK = 60   # seconds a busy group is sent to DM
+_redeem_user_hits: dict[int, list] = {}
+_redeem_group_hits: dict[int, list] = {}
+_redeem_group_blocked: dict[int, float] = {}
+
+
+async def _redeem_spam_guard(message: Message) -> bool:
+    """True when this /redeem should be dropped. A busy group gets one "use DM" notice per block."""
+    uid = message.from_user.id
+    if uid in ADMIN_IDS:
+        return False
+    now = time.time()
+    hits = [t for t in _redeem_user_hits.get(uid, []) if now - t < SPAM_WINDOW]
+    hits.append(now)
+    _redeem_user_hits[uid] = hits[-(SPAM_USER_LIMIT + 1):]
+    too_fast = len(hits) > SPAM_USER_LIMIT
+
+    if message.chat.type == ChatType.PRIVATE:
+        return too_fast
+
+    chat_id = message.chat.id
+    if now < _redeem_group_blocked.get(chat_id, 0):
+        return True          # notice already sent, stay quiet
+    if too_fast:
+        return True          # one spammer doesn't count against the whole group
+    group = [t for t in _redeem_group_hits.get(chat_id, []) if now - t < SPAM_WINDOW]
+    group.append(now)
+    _redeem_group_hits[chat_id] = group
+    if len(group) <= SPAM_GROUP_LIMIT:
+        return False
+
+    # Set before any await so simultaneous messages can't send a second notice.
+    _redeem_group_blocked[chat_id] = now + SPAM_GROUP_BLOCK
+    _redeem_group_hits[chat_id] = []
+    try:
+        bot_info = await bot.me()
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Come here", url=f"https://t.me/{bot_info.username}")]
+        ])
+        await message.answer(
+            "⚠️ <b>Too many redeem commands here.</b>\nPlease use <code>/redeem</code> in the bot's DM.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb
+        )
+    except (TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest):
+        pass
+    return True
+
+
 @main_router.message(Command("redeem"))
 async def redeem_promo_cmd(message: Message, command: CommandObject):
     uid_int = message.from_user.id
     if is_ghost_banned(uid_int) or is_shadow_banned(uid_int): return
+    if await _redeem_spam_guard(message): return
 
     # Small local helper: a promo redemption already updated the database by
     # the time most of these replies fire, so a send failure (flood control,
@@ -3777,18 +3831,18 @@ async def new_year_stats_cmd(message: Message):
         status, left, left_label = "Ended", 0, "Ends in"
     hours, mins = divmod(int(left) // 60, 60)
     lines = [
-        "<b>「 🎆 NEW YEAR REDEEM STATS 」</b>",
+        "<b>「 NEW YEAR REDEEM STATS 」</b>",
         "━━━━━━━━━━━━━━━━━",
-        f"🎫 Code: <code>{code}</code>",
-        f"📌 Status: <b>{status}</b>",
+        f"Code: <code>{code}</code>",
+        f"Status: <b>{status}</b>",
     ]
     if status != "Ended":
-        lines.append(f"⏳ {left_label}: <b>{hours}h {mins}m</b>")
+        lines.append(f"{left_label}: <b>{hours}h {mins}m</b>")
     lines += [
-        f"👥 Total redeemed: <b>{total:,}</b>",
-        f"🌱 New players: <b>{new:,}</b>",
-        f"🎖️ Older players: <b>{total - new:,}</b>",
-        f"💠 Redeem Shards given: <b>{total * shards:,}</b>",
+        f"Total redeemed: <b>{total:,}</b>",
+        f"New players: <b>{new:,}</b>",
+        f"Older players: <b>{total - new:,}</b>",
+        f"Redeem Shards given: <b>{total * shards:,}</b>",
     ]
     await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
 
