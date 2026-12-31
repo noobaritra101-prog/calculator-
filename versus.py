@@ -571,13 +571,11 @@ async def _edit_pending_msg(cq: CallbackQuery, text: str, kb: InlineKeyboardMark
 
 def _pending_kb(uid_a: int, uid_b: int, match_id: str = None, show_webapp: bool = False) -> InlineKeyboardMarkup:
     rows = [
+        [InlineKeyboardButton(text="Settings", callback_data=f"vs_settings_{uid_a}_{uid_b}")],
         [
-            InlineKeyboardButton(text="Accept", callback_data=f"vs_accept_{uid_a}_{uid_b}", style=ButtonStyle.SUCCESS),
+            InlineKeyboardButton(text="Accept", callback_data=f"vs_accept_{uid_a}_{uid_b}"),
             InlineKeyboardButton(text="Decline", callback_data=f"vs_decline_{uid_a}_{uid_b}", style=ButtonStyle.DANGER),
         ],
-        [
-            InlineKeyboardButton(text="⚙️ Settings", callback_data=f"vs_settings_{uid_a}_{uid_b}", style=ButtonStyle.PRIMARY),
-        ]
     ]
     if match_id and show_webapp:
         rows.append([_versus_webapp_button(match_id, "🎮 View / Respond in App")])
@@ -588,11 +586,11 @@ def _settings_kb(uid_a: int, uid_b: int) -> InlineKeyboardMarkup:
     """Main settings menu:  [Mode][Rarity] / [Universe] / [Back & Save]"""
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="Mode",   callback_data=f"vs_submenu_mode_{uid_a}_{uid_b}",   style=ButtonStyle.PRIMARY),
-            InlineKeyboardButton(text="Rarity", callback_data=f"vs_submenu_rarity_{uid_a}_{uid_b}", style=ButtonStyle.PRIMARY),
+            InlineKeyboardButton(text="Mode",   callback_data=f"vs_submenu_mode_{uid_a}_{uid_b}"),
+            InlineKeyboardButton(text="Rarity", callback_data=f"vs_submenu_rarity_{uid_a}_{uid_b}"),
         ],
-        [InlineKeyboardButton(text="Universe", callback_data=f"vs_animepick_0_{uid_a}_{uid_b}", style=ButtonStyle.PRIMARY)],
-        [InlineKeyboardButton(text="Back & Save", callback_data=f"vs_back_{uid_a}_{uid_b}")],
+        [InlineKeyboardButton(text="Universe", callback_data=f"vs_animepick_0_{uid_a}_{uid_b}")],
+        [InlineKeyboardButton(text="Back & Save", callback_data=f"vs_back_{uid_a}_{uid_b}", style=ButtonStyle.SUCCESS)],
     ])
 
 
@@ -600,7 +598,7 @@ def _mode_kb(uid_a: int, uid_b: int, current_display: str) -> InlineKeyboardMark
     row = [InlineKeyboardButton(
         text=DISPLAY_LABELS[d],
         callback_data=f"vs_setdisplay_{d}_{uid_a}_{uid_b}",
-        style=ButtonStyle.SUCCESS if d == current_display else ButtonStyle.PRIMARY
+        style=ButtonStyle.SUCCESS if d == current_display else None
     ) for d in DISPLAY_MODES]
     return InlineKeyboardMarkup(inline_keyboard=[
         row,
@@ -613,7 +611,7 @@ def _rarity_kb(uid_a: int, uid_b: int, current_mode: str) -> InlineKeyboardMarku
         return InlineKeyboardButton(
             text=(f"{MODE_ICONS[m]} {m}" if m != "Mix" else m),
             callback_data=f"vs_setmatchmode_{m}_{uid_a}_{uid_b}",
-            style=ButtonStyle.SUCCESS if m == current_mode else ButtonStyle.PRIMARY
+            style=ButtonStyle.SUCCESS if m == current_mode else None
         )
     return InlineKeyboardMarkup(inline_keyboard=[
         [btn("Divine"), btn("Elite")],
@@ -633,7 +631,7 @@ def _anime_picker_kb(uid_a: int, uid_b: int, options: list, page: int,
         row.append(InlineKeyboardButton(
             text=str(i + 1),
             callback_data=f"vs_setanime_{i}_{uid_a}_{uid_b}",
-            style=ButtonStyle.SUCCESS if (current_anime and name.lower() == current_anime.lower()) else ButtonStyle.PRIMARY
+            style=ButtonStyle.SUCCESS if (current_anime and name.lower() == current_anime.lower()) else None
         ))
         if len(row) == 4:
             rows.append(row)
@@ -643,7 +641,7 @@ def _anime_picker_kb(uid_a: int, uid_b: int, options: list, page: int,
     rows.append([InlineKeyboardButton(
         text="All Anime",
         callback_data=f"vs_setanime_x_{uid_a}_{uid_b}",
-        style=ButtonStyle.SUCCESS if not current_anime else ButtonStyle.PRIMARY
+        style=ButtonStyle.SUCCESS if not current_anime else None
     )])
     if pages > 1:
         nav = []
@@ -995,6 +993,15 @@ async def versus_cmd(message: Message):
         )
         return
 
+    # Saved Universe: applies only if both players can draft from it, else All Anime.
+    saved_anime = db["users"].get(str(uid), {}).get("default_versus_anime")
+    if saved_anime:
+        usable = _usable_modes(_anime_tier_counts(uid, db), _anime_tier_counts(target.id, db), saved_anime)
+        if usable:
+            saved_mode = _best_mode(saved_mode, usable)
+        else:
+            saved_anime = None
+
     name_a = get_mention(uid, message.from_user.full_name)
     name_b = get_mention(target.id, target.full_name)
     key    = _state_key(uid, target.id)
@@ -1010,7 +1017,7 @@ async def versus_cmd(message: Message):
         "msg_id":      None,
         "stage":       "pending",
         "mode":        saved_mode,
-        "anime":       None,
+        "anime":       saved_anime,
         "anime_opts":  [],
         "display":     saved_display,
         "roster_a":    {},
@@ -1035,13 +1042,7 @@ async def versus_cmd(message: Message):
 
     kb = _pending_kb(uid, target.id, match_id, show_webapp=(saved_display == "web"))
 
-    pending_text = (
-        f"<b>{name_a} has challenged {name_b} to a Card Battle!</b>\n\n"
-        f"<b>⤷「 Mode: {MODE_ICONS[saved_mode]} {saved_mode} 」</b>\n"
-        f"<b>⤷「 Display: {DISPLAY_ICONS[saved_display]} {DISPLAY_LABELS[saved_display]} 」</b>\n"
-        f"━━━━━━━━━━━━━━━\n\n"
-        f"<b><i>{name_b}, will you accept the challenge?</i></b>"
-    )
+    pending_text = _challenge_text(active_versus[key], name_a, name_b)
 
     board_pic = db.get("settings", {}).get("pic_versus")
     if board_pic:
@@ -1086,37 +1087,42 @@ async def _accept_timeout(key: frozenset, msg_id: int, chat_id: int):
 # ACCEPT / DECLINE / SETTINGS CALLBACKS
 # ==========================================
 def _settings_summary(state: dict) -> str:
-    display = _display_of(state)
+    mode    = state["mode"]
+    rarity  = mode if mode == "Mix" else f"{mode} {MODE_ICONS[mode]}"
     return (
-        f"🎮 Mode: {DISPLAY_ICONS[display]} <b>{DISPLAY_LABELS[display]}</b>\n"
-        f"💎 Rarity: {MODE_ICONS[state['mode']]} <b>{state['mode']}</b>\n"
-        f"🌌 Universe: <b>{html.escape(_anime_label(state))}</b>"
+        f"• <b>Mode:</b> {DISPLAY_LABELS[_display_of(state)]}\n"
+        f"• <b>Rarity:</b> {rarity}\n"
+        f"• <b>Universe:</b> {html.escape(_anime_label(state))}"
+    )
+
+
+def _challenge_text(state: dict, name_a: str, name_b: str, rematch: bool = False) -> str:
+    head = (f"🔁 Rematch! {name_a} has challenged {name_b} to another Card Battle!" if rematch
+            else f"{name_a} has challenged {name_b} to a Card Battle!")
+    return (
+        f"{head}\n\n"
+        f"{_settings_summary(state)}\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"{name_b}, will you accept the {'rematch' if rematch else 'challenge'}?"
     )
 
 
 async def _show_settings(cq: CallbackQuery, state: dict, uid_a: int, uid_b: int, section: str = "main",
                          page: int = 0, options: list | None = None) -> None:
     """Render one of the settings screens (main / mode / rarity / universe)."""
-    head = "<b>⚙️ Versus Match Settings</b>\n"
+    text = "<u>Versus Match Settings</u> :\n\n" + _settings_summary(state)
     if section == "mode":
-        text = (head + "Choose where this match is played:\n\n" + _settings_summary(state) + "\n\n"
-                "<i>Chat Mode plays out as board edits in this chat. Web Mode plays out "
-                "entirely in the Battle Arena app — this chat message won't keep updating.</i>")
         kb = _mode_kb(uid_a, uid_b, _display_of(state))
     elif section == "rarity":
-        text = head + "Choose the rarity to draft from:\n\n" + _settings_summary(state)
         kb = _rarity_kb(uid_a, uid_b, state["mode"])
     elif section == "universe":
         options = options or []
         start = page * ANIME_PER_PAGE
         lines = "\n".join(f"<b>{i + 1}.</b> {html.escape(n)}"
                           for i, n in enumerate(options[start:start + ANIME_PER_PAGE], start=start))
-        text = (head + "🌌 <b>Universe</b> — only cards from the chosen anime will spawn.\n"
-                f"Showing anime where <b>both players</b> have {MIN_DRAFT_CARDS}+ usable cards.\n\n"
-                f"{lines}\n\nCurrent: <b>{html.escape(_anime_label(state))}</b>")
+        text += f"\n\n{lines}"
         kb = _anime_picker_kb(uid_a, uid_b, options, page, state.get("anime"))
     else:
-        text = head + "Pick a setting to change:\n\n" + _settings_summary(state)
         kb = _settings_kb(uid_a, uid_b)
     await _edit_pending_msg(cq, text, kb)
 
@@ -1306,20 +1312,14 @@ async def vs_back_cb(cq: CallbackQuery):
     if db["users"].get(str(uid_a), {}).get("default_versus_display") != display:
         db["users"][str(uid_a)]["default_versus_display"] = display
         changed = True
+    if db["users"].get(str(uid_a), {}).get("default_versus_anime") != state.get("anime"):
+        db["users"][str(uid_a)]["default_versus_anime"] = state.get("anime")
+        changed = True
     if changed:
         save_db()
 
     kb = _pending_kb(uid_a, uid_b, state.get("match_id"), show_webapp=(display == "web"))
-    await _edit_pending_msg(
-        cq,
-        f"<b>{name_a} has challenged {name_b} to a Card Battle!</b>\n\n"
-        f"「 Mode: {MODE_ICONS[mode]} {mode} 」\n"
-        f"{_anime_line(state)}"
-        f"「 Display: {DISPLAY_ICONS[display]} {DISPLAY_LABELS[display]} 」\n"
-        f"━━━━━━━━━━━━━━━━━\n\n"
-        f"<b><i>{name_b}, will you accept the challenge?</i></b>",
-        kb
-    )
+    await _edit_pending_msg(cq, _challenge_text(state, name_a, name_b), kb)
     await cq.answer("✅ Settings saved!")
 
 
@@ -2390,14 +2390,7 @@ async def api_versus_mode(req: VersusModeReq):
 
     name_a = get_mention(state["challenger"], state["name_a"])
     name_b = get_mention(state["opponent"], state["name_b"])
-    text = (
-        f"<b>{name_a} has challenged {name_b} to a Card Battle!</b>\n\n"
-        f"「 Mode: {MODE_ICONS[req.mode]} {req.mode} 」\n"
-        f"{_anime_line(state)}"
-        f"「 Display: {DISPLAY_ICONS[_display_of(state)]} {DISPLAY_LABELS[_display_of(state)]} 」\n"
-        f"━━━━━━━━━━━━━━━━━\n\n"
-        f"<b><i>{name_b}, will you accept the challenge?</i></b>"
-    )
+    text = _challenge_text(state, name_a, name_b)
     kb = _pending_kb(state["challenger"], state["opponent"], state["match_id"], show_webapp=(_display_of(state) == "web"))
     try:
         if state.get("photo_board_active"):
@@ -2586,15 +2579,8 @@ async def api_versus_rematch(req: VersusActionReq):
     active_versus_by_id[match_id] = key
 
     kb = _pending_kb(uid, other_uid, match_id, show_webapp=(display == "web"))
-    pending_text = (
-        f"<b>🔁 Rematch! {_link(uid, name_mine)} has challenged {_link(other_uid, name_other)} "
-        f"to another Card Battle!</b>\n\n"
-        f"<b>⤷「 Mode: {MODE_ICONS[mode]} {mode} 」</b>\n"
-        f"{_anime_line(active_versus[key])}"
-        f"<b>⤷「 Display: {DISPLAY_ICONS[display]} {DISPLAY_LABELS[display]} 」</b>\n"
-        f"━━━━━━━━━━━━━━━\n\n"
-        f"<b><i>{_link(other_uid, name_other)}, will you accept the rematch?</i></b>"
-    )
+    pending_text = _challenge_text(active_versus[key], _link(uid, name_mine),
+                                   _link(other_uid, name_other), rematch=True)
 
     if chat_id:
         try:
