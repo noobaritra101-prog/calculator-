@@ -3173,7 +3173,37 @@ def _norm_series(name) -> str:
 # after deploy); after that it behaves like a normal promo (/list_promos, /del_promo work on it, and
 # deleting it keeps it deleted). Edit here BEFORE deploying; changing it later won't touch a code that's
 # already in the database.
-BUILTIN_PROMOS = {}   # no built-in codes right now
+# HAPPYNEWYEAR is open for 1 and 2 January 2027, India time.
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+BUILTIN_PROMOS = {
+    "HAPPYNEWYEAR": {
+        "starts_at":  datetime(2027, 1, 1, tzinfo=_IST).timestamp(),
+        "expires_at": datetime(2027, 1, 3, tzinfo=_IST).timestamp(),   # end of 2 January
+        "max_claims": 1_000_000,   # no practical limit; one claim per user
+        "allow_new_players": True,   # accounts under NEW_PLAYER_DAYS can redeem this code
+        "footer": "𝑾𝒊𝒔𝒉𝒊𝒏𝒈 𝒚𝒐𝒖 𝒂 𝑯𝒂𝒑𝒑𝒚 𝑵𝒆𝒘 𝒚𝒆𝒂𝒓 !!",
+        "rewards": [
+            {"type": "shards", "shards": 2027},   # paid as Redeem Shards
+            {"type": "banner", "banner_ids": ["17", "18", "19"], "amount": 1},
+            {
+                "type": "anycard", "rarity": "Divine ❄️", "amount": 1,
+                "exclude_ids": ["DB-0513F7", "DB-F23ECD"],
+                "exclude_series": ["bleach", "demonslayer", "haikyu", "naruto", "onepiece"],
+                "exclude_christmas": True,
+                "locked_chance": 25,        # 25% locked series, 75% unlocked
+                "locked_picks_per_anime": 2,  # only 2 random cards from each locked anime are in the pool
+                # Exceptions: these locked series put up to 6 random cards in the pool.
+                "locked_picks_override": {"bluearchive": 6, "recordofragnarok": 6, "genshinimpact": 6},
+                "locked_dupes": False,      # a locked card is never one the user already owns
+                "dupe_chance": 40,          # unlocked: 40% give a card the user already owns
+                # New players: unlocked series only, with this chance of a Kung Fu Panda card.
+                "new_player_series": "kungfupanda",
+                "new_player_series_chance": 40,
+            },
+        ],
+    },
+}
 
 # Codes that used to be built in. They are deleted from db["promos"] the next time /redeem runs,
 # so a copy already saved in the database stops working too.
@@ -3198,7 +3228,8 @@ def _seed_builtin_promos(db: dict) -> None:
             promos[code]["rewards"] = [dict(r) for r in data["rewards"]]
 
 
-def _anycard_pool(db: dict, rarity: str | None = None, exclude_ids=()) -> dict:
+def _anycard_pool(db: dict, rarity: str | None = None, exclude_ids=(),
+                  exclude_series=None, exclude_christmas: bool = False) -> dict:
     """Cards the 'anycard' promo reward can give: the given rarity (any rarity if None), locked or unlocked series, but never
     a star card (starred by any user), a Halloween card, a Diwali card, one of ANYCARD_EXCLUDED_SERIES, or a card ID in
     `exclude_ids` (set per reward, e.g. 4KSPECIAL never gives DB-0513F7)."""
@@ -3206,16 +3237,19 @@ def _anycard_pool(db: dict, rarity: str | None = None, exclude_ids=()) -> dict:
     star_ids = set()
     for u in db.get("users", {}).values():
         star_ids.update(u.get("star_purchases", []) or [])
+    series = ANYCARD_EXCLUDED_SERIES if exclude_series is None else exclude_series
     pool = {}
     for cid, c in db.get("global_cards", {}).items():
         if cid in star_ids or str(cid).upper() in blocked_ids:
             continue
         if rarity and format_rarity(c.get("rarity", "")) != format_rarity(rarity):
             continue
-        if config.is_halloween_card(c) or config.is_diwali_edition_card(c):
+        if c.get("event") or config.is_halloween_card(c) or config.is_diwali_edition_card(c):
+            continue
+        if exclude_christmas and (c.get("event") == "christmas" or "🎄" in str(c.get("name", ""))):
             continue
         anime = _norm_series(c.get("anime", ""))
-        if any(ex in anime for ex in ANYCARD_EXCLUDED_SERIES):
+        if any(ex in anime for ex in series):
             continue
         pool[cid] = c
     return pool
@@ -3441,8 +3475,11 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
         return
 
     # New accounts can't redeem promo codes until they are NEW_PLAYER_DAYS old.
+    # (Built-in codes marked allow_new_players skip this lock.)
     _ru = load_db().get("users", {}).get(str(uid_int))
-    if _ru is None or is_new_player(_ru):
+    new_player = _ru is None or is_new_player(_ru)
+    code_arg = (command.args or "").upper().strip()
+    if new_player and not BUILTIN_PROMOS.get(code_arg, {}).get("allow_new_players"):
         _age = account_age_days(_ru) or 0
         _left = max(1, int(NEW_PLAYER_DAYS - _age) + 1)
         _txt = (f"<b>Promo Codes Locked 🔒</b>\nPromo codes unlock once your account is "
@@ -3485,6 +3522,15 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
         )
         return
 
+    # Not open yet.
+    if promo.get("starts_at") and time.time() < promo["starts_at"]:
+        await safe_reply(
+            "<b>Code Not Active Yet</b>\n"
+            "This promo code can't be redeemed yet. Please try again later.",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
     # Expired because every claim has been used.
     if len(promo["claimed_by"]) >= promo.get("max_claims", 0):
         await safe_reply(
@@ -3505,6 +3551,21 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
             rewards_to_process = [{"type": "shards", "shards": promo.get("shards", 0)}]
         elif legacy_type == "card":
             rewards_to_process = [{"type": "card", "rarity": promo.get("rarity", "Basic 🃏"), "amount": promo.get("amount", 1)}]
+
+    # If a card reward has nothing to give, stop here so the user keeps their claim.
+    for reward in rewards_to_process:
+        if reward["type"] != "anycard":
+            continue
+        check_pool = _anycard_pool(db, reward.get("rarity"), reward.get("exclude_ids"),
+                                   reward.get("exclude_series"), reward.get("exclude_christmas", False))
+        if new_player and reward.get("new_player_series"):
+            locked = [a.lower().strip() for a in db.get("settings", {}).get("locked_animes", [])]
+            check_pool = {k: v for k, v in check_pool.items()
+                          if v["anime"].lower().strip() not in locked
+                          or reward["new_player_series"] in _norm_series(v["anime"])}
+        if not check_pool:
+            await safe_reply("This reward isn't available right now. Please try again later.")
+            return
 
     shards_awarded  = 0
     cards_awarded   = []
@@ -3559,25 +3620,59 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
                     cards_awarded.append((card_data, 1))
 
         elif reward["type"] == "anycard":
-            any_pool = _anycard_pool(db, reward.get("rarity"), reward.get("exclude_ids"))
+            any_pool = _anycard_pool(db, reward.get("rarity"), reward.get("exclude_ids"),
+                                     reward.get("exclude_series"), reward.get("exclude_christmas", False))
             if any_pool:
                 user_cards = db["users"][user_id].setdefault("cards", {})
                 locked_pool   = {k: v for k, v in any_pool.items() if v["anime"].lower().strip() in locked_animes_lower}
                 unlocked_pool = {k: v for k, v in any_pool.items() if k not in locked_pool}
                 locked_chance = reward.get("locked_chance", 20)
+                per_anime = reward.get("locked_picks_per_anime")
+                special = reward.get("new_player_series") if new_player else None
+                if special:
+                    # New players never draw from locked series.
+                    special_pool = {k: v for k, v in any_pool.items() if special in _norm_series(v["anime"])}
+                    other_pool = {k: v for k, v in unlocked_pool.items() if k not in special_pool}
+                    locked_pool, per_anime = {}, None
+                if per_anime:
+                    # Chosen at random on first use, then saved so every user draws from the same cards.
+                    picks = promo.setdefault("locked_picks", {})
+                    by_anime = {}
+                    for k, v in locked_pool.items():
+                        by_anime.setdefault(_norm_series(v["anime"]), []).append(k)
+                    overrides = reward.get("locked_picks_override") or {}
+                    for anime_key, ids in by_anime.items():
+                        limit = next((n for name, n in overrides.items() if name in anime_key), per_anime)
+                        keep = [i for i in picks.get(anime_key, []) if i in ids]
+                        rest = [i for i in ids if i not in keep]
+                        keep += random.sample(rest, min(max(0, limit - len(keep)), len(rest)))
+                        picks[anime_key] = keep
+                    chosen = {i for ids in picks.values() for i in ids}
+                    locked_pool = {k: v for k, v in locked_pool.items() if k in chosen}
                 for _ in range(reward.get("amount", 1)):
+                    if special:
+                        use_special = special_pool and (
+                            not other_pool or random.randint(1, 100) <= reward.get("new_player_series_chance", 40))
+                        unlocked_pool = special_pool if use_special else other_pool
+                    if not reward.get("locked_dupes", True):
+                        locked_pool = {k: v for k, v in locked_pool.items() if k not in user_cards}
+                    if not locked_pool and not unlocked_pool:
+                        break
                     # locked_chance % of the time the card comes from a locked series, otherwise from an
                     # unlocked one (falls back to the other side if that side has no cards).
                     if locked_pool and (not unlocked_pool or random.randint(1, 100) <= locked_chance):
                         base_pool = locked_pool
                     else:
                         base_pool = unlocked_pool or locked_pool
-                    # Same duplicate rule as rarity cards: 20% may repeat, otherwise prefer unowned.
-                    eligible = base_pool
-                    if random.randint(1, 100) > 20:
-                        fresh = {k: v for k, v in base_pool.items() if k not in user_cards}
-                        if fresh:
-                            eligible = fresh
+                    fresh = {k: v for k, v in base_pool.items() if k not in user_cards}
+                    dupe_chance = reward.get("dupe_chance")
+                    if dupe_chance is None:
+                        # Same duplicate rule as rarity cards: 20% may repeat, otherwise prefer unowned.
+                        eligible = base_pool if random.randint(1, 100) <= 20 else (fresh or base_pool)
+                    else:
+                        # Exact chance of a card the user already owns (needs at least one in the pool).
+                        owned = {k: v for k, v in base_pool.items() if k in user_cards}
+                        eligible = owned if owned and (not fresh or random.randint(1, 100) <= dupe_chance) else fresh
                     card_id, card_data = random.choice(list(eligible.items()))
                     if card_id not in user_cards:
                         user_cards[card_id] = {"name": card_data["name"], "rarity": card_data["rarity"], "amount": 0}
@@ -3591,7 +3686,12 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
             # it from a promo. If nothing eligible is left (e.g. the target
             # banner was removed, or only the default remains), this reward
             # is silently skipped rather than falling back to the default.
-            target_bid = banners.pick_redeemable_banner_id(db, reward.get("banner_id", "r"))
+            if reward.get("banner_ids"):
+                # Random pick from the listed banners; try the next one if a banner can't be given.
+                choices = random.sample(reward["banner_ids"], len(reward["banner_ids"]))
+                target_bid = next((b for b in (banners.pick_redeemable_banner_id(db, c) for c in choices) if b), None)
+            else:
+                target_bid = banners.pick_redeemable_banner_id(db, reward.get("banner_id", "r"))
             if target_bid:
                 user_banners = db["users"][user_id].setdefault("banners", {})
                 if target_bid not in user_banners:
@@ -3602,6 +3702,8 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
                 banners_awarded.append((banner_meta.get("name", "Unnamed"), target_bid, qty))
 
     promo["claimed_by"].append(user_id)
+    if new_player:
+        promo.setdefault("new_claims", []).append(user_id)
     await check_and_reward_referral(user_id, db)
     save_db()
 
@@ -3628,6 +3730,9 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
     for bname, bid, qty in banners_awarded:
         msg_lines.append(f" • 🖼️ <b>{bname}</b> Banner (ID {bid}) x{qty} — check /mybanners")
     msg_lines.append("\n━━━━━━━━━━━━━━━━━")
+    footer = BUILTIN_PROMOS.get(code, {}).get("footer")
+    if footer:
+        msg_lines.append(f"<b>{footer}</b>")
     caption = "\n".join(msg_lines)
 
     if cards_awarded:
@@ -3649,6 +3754,43 @@ async def redeem_promo_cmd(message: Message, command: CommandObject):
             await safe_reply(caption, parse_mode=ParseMode.HTML)
     else:
         await safe_reply(caption, parse_mode=ParseMode.HTML)
+
+
+@main_router.message(Command("newstats"))
+async def new_year_stats_cmd(message: Message):
+    """Admin only: progress of the HAPPYNEWYEAR code."""
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    code = "HAPPYNEWYEAR"
+    promo = load_db().get("promos", {}).get(code) or BUILTIN_PROMOS[code]
+    total = len(promo.get("claimed_by", []))
+    new = len(promo.get("new_claims", []))
+    shards = next((r["shards"] for r in promo["rewards"] if r["type"] == "shards"), 0)
+    now = time.time()
+    if now < promo.get("starts_at", 0):
+        status, left = "Not started", promo["starts_at"] - now
+        left_label = "Opens in"
+    elif now <= promo.get("expires_at", now):
+        status, left = "Live", promo.get("expires_at", now) - now
+        left_label = "Ends in"
+    else:
+        status, left, left_label = "Ended", 0, "Ends in"
+    hours, mins = divmod(int(left) // 60, 60)
+    lines = [
+        "<b>「 🎆 NEW YEAR REDEEM STATS 」</b>",
+        "━━━━━━━━━━━━━━━━━",
+        f"🎫 Code: <code>{code}</code>",
+        f"📌 Status: <b>{status}</b>",
+    ]
+    if status != "Ended":
+        lines.append(f"⏳ {left_label}: <b>{hours}h {mins}m</b>")
+    lines += [
+        f"👥 Total redeemed: <b>{total:,}</b>",
+        f"🌱 New players: <b>{new:,}</b>",
+        f"🎖️ Older players: <b>{total - new:,}</b>",
+        f"💠 Redeem Shards given: <b>{total * shards:,}</b>",
+    ]
+    await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 # ==========================================
