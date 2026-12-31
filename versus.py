@@ -7,11 +7,12 @@ from datetime import datetime, timezone
 from aiogram import F
 from aiogram.types import (
     Message, CallbackQuery,
-    InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
+    InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto,
+    InputRichMessage, InputRichMessageMedia
 )
 from aiogram.filters import Command
 from aiogram.enums import ParseMode, ButtonStyle
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -497,10 +498,49 @@ def _apply_draw_request(state: dict, uid: int) -> tuple[bool, str, bool]:
     return True, "🤝 Draw offer sent!", bool(state.get("draw_req_a") and state.get("draw_req_b"))
 
 
+async def _show_rich_board(chat_id: int, msg_id: int, rich: InputRichMessage,
+                           kb: InlineKeyboardMarkup | None = None) -> int:
+    """
+    Edits the board in place as a rich message. A photo message (the challenge
+    with a board picture) can't be edited into one, so it is replaced once.
+    Returns the board's current message_id.
+    """
+    for _ in range(3):
+        try:
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id, message_id=msg_id,
+                    rich_message=rich, reply_markup=kb
+                )
+                return msg_id
+            except TelegramBadRequest as e:
+                err = str(e).lower()
+                if "not modified" in err:
+                    return msg_id
+                if "no text in the message" not in err:
+                    raise
+            sent = await bot.send_rich_message(chat_id=chat_id, rich_message=rich, reply_markup=kb)
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=msg_id)
+            except Exception:
+                pass
+            return sent.message_id
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after)
+        except Exception as e:
+            print(f"[versus] rich board failed: {e!r}")
+            break
+    return msg_id
+
+
 async def _safe_edit_photo_board(chat_id: int, msg_id: int, text: str, kb: InlineKeyboardMarkup | None = None, file_id: str = None) -> int:
     """
-    Safely edits a board message. Never creates a new message.
+    Safely edits a board message. Only creates a new message when a photo
+    board has to be replaced by a rich one.
     """
+    if isinstance(text, InputRichMessage):
+        return await _show_rich_board(chat_id, msg_id, text, kb)
+
     MAX_RETRIES = 3
     RETRY_DELAY = 2.0
 
@@ -677,7 +717,7 @@ def _web_mode_freeze_board(state: dict) -> tuple[str, InlineKeyboardMarkup]:
 
 def _build_board(state: dict, db: dict,
                  stage_hint: str = "",
-                 pulled_card_id: str = None) -> tuple[str, InlineKeyboardMarkup | None]:
+                 pulled_card_id: str = None) -> tuple[InputRichMessage, InlineKeyboardMarkup | None]:
     uid_a    = state["challenger"]
     uid_b    = state["opponent"]
     name_a   = state["name_a"]
@@ -695,53 +735,54 @@ def _build_board(state: dict, db: dict,
 
     def role_line(role: str, roster: dict) -> str:
         cid = roster.get(role)
-        padded_role = f"{role:<16}"
         if not cid:
-            return f"⦿  <b>{padded_role}</b> ➜  ○○○"
+            return f"<li><b>{role}</b>  ➜  ○○○</li>"
         cdata = db["global_cards"].get(cid, {})
-        card_name = cdata.get('name', '?')
+        card_name = html.escape(cdata.get('name', '?'))
         rarity_formatted = format_rarity(cdata.get('rarity',''))
-        return f"⦿  <b>{padded_role}</b> ➜  <b>{card_name}</b>  《 {rarity_formatted} 》"
+        return f"<li><b>{role}</b>  ➜  <b>{card_name}</b>  《 {rarity_formatted} 》</li>"
 
-    lines_a = "\n".join(role_line(r, roster_a) for r in ROLES)
-    lines_b = "\n".join(role_line(r, roster_b) for r in ROLES)
+    def player_block(link: str, roster: dict) -> str:
+        return f"<h2>⬤ {link}</h2><ul>{''.join(role_line(r, roster) for r in ROLES)}</ul>"
 
-    turn_link = _link(uid_a, name_a) if turn_uid == uid_a else _link(uid_b, name_b)
+    parts = [
+        f"<h1>「  NEXUS  — {_mode_title(state)} Draft ぁ 」</h1>",
+        "<hr/>",
+        player_block(link_a, roster_a),
+        player_block(link_b, roster_b),
+    ]
 
-    pulled_line = ""
+    media = []
     if pulled_card_id:
         cdata = db["global_cards"].get(pulled_card_id, {})
-        pulled_line = (
-            f"\n\n🎲 <b>Pulled:</b> {cdata.get('name','?')}"
-            f"  《 {format_rarity(cdata.get('rarity',''))} 》"
+        parts.append(
+            f"<p>🎲 <b>Pulled:</b> {html.escape(cdata.get('name','?'))}"
+            f"  《 {format_rarity(cdata.get('rarity',''))} 》</p>"
         )
+        if cdata.get("file_id"):
+            parts.append('<img src="tg://photo?id=card" tg-spoiler/>')
+            media.append(InputRichMessageMedia(
+                id="card", media=InputMediaPhoto(media=cdata["file_id"])
+            ))
 
-    draw_req_line = ""
     if stage_hint == "pull":
         req_a = state.get("draw_req_a")
         req_b = state.get("draw_req_b")
-        if req_a and not req_b:
-            draw_req_line = f"\n\n🤝 <b>{name_a}</b> has offered a draw. Waiting for {name_b}…"
-        elif req_b and not req_a:
-            draw_req_line = f"\n\n🤝 <b>{name_b}</b> has offered a draw. Waiting for {name_a}…"
+        if req_a != req_b:
+            offered, waiting = (name_a, name_b) if req_a else (name_b, name_a)
+            parts.append(
+                f"<p>🤝 <b>{html.escape(offered)}</b> has offered a draw. "
+                f"Waiting for {html.escape(waiting)}…</p>"
+            )
 
-    text = (
-        f"<b>「  NEXUS  — {_mode_title(state)} Draft ぁ 」</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-        f"⬤ <b>{link_a}</b>\n"
-        f"{lines_a}\n\n"
-        f"⬤ <b>{link_b}</b>\n"
-        f"{lines_b}\n"
-        f"━━━━━━━━━━━━━━━━━━━\n"
-    )
-
+    parts.append("<hr/>")
     if state["stage"] == "ready_check":
-        text += "<b>⚔️ Both players must click Ready to begin!</b>"
+        parts.append("<footer>⚔️ Both players must click Ready to begin!</footer>")
     else:
-        text += f"<b>Turn   ➜  {turn_link}</b>"
+        turn_link = _link(uid_a, name_a) if turn_uid == uid_a else _link(uid_b, name_b)
+        parts.append(f"<footer>Turn   ➜  {turn_link}</footer>")
 
-    text += pulled_line
-    text += draw_req_line
+    board = InputRichMessage(html="".join(parts), media=media or None)
 
     kb = None
 
@@ -803,7 +844,7 @@ def _build_board(state: dict, db: dict,
     if kb is not None and match_id and _display_of(state) == "web":
         kb.inline_keyboard.append([_versus_webapp_button(match_id)])
 
-    return text, kb
+    return board, kb
 
 
 # ==========================================
@@ -1483,44 +1524,8 @@ async def vs_pull_cb(cq: CallbackQuery):
             await cq.answer(msg, show_alert=True)
             return
 
-        cdata = db["global_cards"].get(card_id, {})
-        file_id = cdata.get("file_id")
-
-        text, kb = _build_board(state, db, stage_hint="role", pulled_card_id=card_id)
-        is_first_pull = not state.get("photo_board_active")
-
-        if is_first_pull:
-            if file_id:
-                try:
-                    sent = await bot.send_photo(
-                        chat_id=state["chat_id"],
-                        photo=file_id,
-                        caption=text,
-                        parse_mode=ParseMode.HTML,
-                        has_spoiler=True,
-                        show_caption_above_media=True,
-                        reply_markup=kb
-                    )
-                    state["msg_id"] = sent.message_id
-                    state["photo_board_active"] = True
-                    try:
-                        await cq.message.delete()
-                    except Exception:
-                        pass
-                except Exception:
-                    state["msg_id"] = await _safe_edit_photo_board(state["chat_id"], cq.message.message_id, text, kb)
-                    state["photo_board_active"] = False
-            else:
-                state["msg_id"] = await _safe_edit_photo_board(state["chat_id"], cq.message.message_id, text, kb)
-                state["photo_board_active"] = False
-        else:
-            state["msg_id"] = await _safe_edit_photo_board(
-                chat_id=state["chat_id"],
-                msg_id=state["msg_id"],
-                text=text,
-                kb=kb,
-                file_id=file_id
-            )
+        board, kb = _build_board(state, db, stage_hint="role", pulled_card_id=card_id)
+        state["msg_id"] = await _safe_edit_photo_board(state["chat_id"], state["msg_id"], board, kb)
 
         await cq.answer(msg)
     finally:
