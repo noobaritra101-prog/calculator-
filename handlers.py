@@ -3173,13 +3173,13 @@ def _norm_series(name) -> str:
 # after deploy); after that it behaves like a normal promo (/list_promos, /del_promo work on it, and
 # deleting it keeps it deleted). Edit here BEFORE deploying; changing it later won't touch a code that's
 # already in the database.
-# HAPPYNEWYEAR is open for 1 and 2 January 2027, India time.
+# HAPPYNEWYEAR is open for 1 January 2027 only, India time.
 _IST = timezone(timedelta(hours=5, minutes=30))
 
 BUILTIN_PROMOS = {
     "HAPPYNEWYEAR": {
         "starts_at":  datetime(2027, 1, 1, tzinfo=_IST).timestamp(),
-        "expires_at": datetime(2027, 1, 3, tzinfo=_IST).timestamp(),   # end of 2 January
+        "expires_at": datetime(2027, 1, 2, tzinfo=_IST).timestamp(),   # 12:00 AM, start of 2 January
         "max_claims": 1_000_000,   # no practical limit; one claim per user
         "allow_new_players": True,   # accounts under NEW_PLAYER_DAYS can redeem this code
         "footer": "𝑾𝒊𝒔𝒉𝒊𝒏𝒈 𝒚𝒐𝒖 𝒂 𝑯𝒂𝒑𝒑𝒚 𝑵𝒆𝒘 𝒚𝒆𝒂𝒓 !!",
@@ -3225,8 +3225,9 @@ def _seed_builtin_promos(db: dict) -> None:
             seeded.append(code)
         elif code in promos:
             # Keep an already-saved built-in code in step with the rewards written above
-            # (claims and expiry are left alone).
+            # (claims are left alone).
             promos[code]["rewards"] = [dict(r) for r in data["rewards"]]
+            promos[code]["expires_at"] = data["expires_at"]
 
 
 def _anycard_pool(db: dict, rarity: str | None = None, exclude_ids=(),
